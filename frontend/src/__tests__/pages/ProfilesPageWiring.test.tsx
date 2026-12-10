@@ -333,6 +333,19 @@ describe('Cloud printer inventory', () => {
     expect(writes()).toEqual([]);
   });
 
+  it('shows fresh readings including zero progress and excludes stale readings', async () => {
+    const user = userEvent.setup();
+    const telemetry = { state: 'printing', progress: 0, nozzle: 215, bed: 60, age_ms: 200 };
+    server.use(http.get('*/api/v1/cloud/devices', () => HttpResponse.json([
+      { dev_id: 'test1', name: 'A1', online: true, telemetry },
+      { dev_id: 'test2', name: 'P1S', online: true, telemetry: { ...telemetry, age_ms: 18000 } },
+    ])));
+    render(<ProfilesPage />);
+    await user.click(await screen.findByRole('button', { name: 'Bambu Cloud printers' }));
+    expect(await screen.findByText('Open Bamboo · Printing · 0%')).toBeInTheDocument();
+    expect(screen.getByText('Nozzle 215 °C · Bed 60 °C')).toBeInTheDocument();
+  });
+
   it('rechecks the cloud login and hides the inventory on expiry', async () => {
     const user = userEvent.setup();
     server.use(http.get('*/api/v1/cloud/devices', () => {

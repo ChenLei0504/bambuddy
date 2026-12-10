@@ -2427,6 +2427,13 @@ export interface CloudDevice {
   name: string;
   dev_model_name: string | null;
   dev_product_name: string | null;
+  telemetry?: {
+    state: string;
+    progress: number | null;
+    nozzle: number | null;
+    bed: number | null;
+    age_ms: number;
+  } | null;
   online: boolean;
 }
 

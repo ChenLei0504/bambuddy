@@ -81,6 +81,14 @@ class SlicerSettingsResponse(BaseModel):
     process: list[SlicerSetting] = []
 
 
+class CloudTelemetry(BaseModel):
+    state: str
+    progress: float | None
+    nozzle: float | None
+    bed: float | None
+    age_ms: int
+
+
 class CloudDevice(BaseModel):
     """A bound printer device."""
 
@@ -89,6 +97,7 @@ class CloudDevice(BaseModel):
     dev_model_name: str | None = None
     dev_product_name: str | None = None
     online: bool = False
+    telemetry: CloudTelemetry | None = None
 
 
 class SlicerSettingCreate(BaseModel):

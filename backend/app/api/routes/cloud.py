@@ -45,12 +45,14 @@ from backend.app.schemas.cloud import (
     SlicerSettingUpdate,
 )
 from backend.app.services.bambu_cloud import (
+    BAMBU_API_BASE_CN,
     _SLICER_API_VERSION,
     BambuCloudAuthError,
     BambuCloudError,
     BambuCloudService,
     invalidate_validation_cache,
 )
+from backend.app.services.obn_status import read_status
 
 # Credential read/write lives in the services layer so feature packages can
 # consume it without importing the route layer. Imported here for this
@@ -1073,12 +1075,15 @@ async def get_devices(
         data = await cloud.get_devices()
         devices = data.get("devices", [])
 
+        # The monitor cannot grant access. Only enrich this caller's cloud inventory.
+        live = await asyncio.to_thread(read_status) if cloud.base_url == BAMBU_API_BASE_CN else {}
         return [
             CloudDevice(
                 dev_id=d.get("dev_id", ""),
                 name=d.get("name", "Unknown"),
                 dev_model_name=d.get("dev_model_name"),
                 dev_product_name=d.get("dev_product_name"),
+                telemetry=live.get(d.get("dev_id")) if d.get("online") is True else None,
                 online=d.get("online", False),
             )
             for d in devices

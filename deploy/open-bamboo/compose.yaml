@@ -1,0 +1,41 @@
+name: bambuddy-cloud-preview
+services:
+  monitor:
+    build:
+      context: ../..
+      dockerfile: deploy/open-bamboo/Dockerfile
+    platform: linux/arm64
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - /opt/bambuddy-cloud/private:/session
+      - /opt/bambuddy-cloud/status:/status
+    healthcheck:
+      test: ["CMD", "python", "-B", "-c", "import os,time,sys; sys.exit(not 0 <= time.time()-os.stat('/status/printers.json').st_mtime < 20)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+  web:
+    profiles: [web]
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8001:8000"
+    environment:
+      BAMBUDDY_OBN_STATUS: /status/printers.json
+      PUID: "1000"
+      PGID: "1000"
+    volumes:
+      - /opt/bambuddy-cloud/status:/status:ro
+      - preview_data:/app/data
+      - preview_logs:/app/logs
+volumes:
+  preview_data:
+  preview_logs:
