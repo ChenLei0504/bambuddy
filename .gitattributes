@@ -2,3 +2,4 @@
 # regardless of the user's core.autocrlf setting.
 *.bat text eol=crlf
 deploy/open-bamboo/*.sh text eol=lf
+deploy/docker-entrypoint.sh text eol=lf
