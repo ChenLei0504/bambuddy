@@ -1,0 +1,74 @@
+name: Sync Bambuddy upstream
+
+on:
+  schedule:
+    - cron: '23 21 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: bambuddy-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'ChenLei0504/bambuddy' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Update main from the official repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git remote add upstream https://github.com/maziggy/bambuddy.git
+          git fetch --no-tags upstream refs/heads/main:refs/remotes/upstream/main
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git merge --no-edit upstream/main
+          gh auth setup-git
+          git push origin HEAD:refs/heads/main
+
+      - name: Propose only stable releases to cloud
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag=$(gh api repos/maziggy/bambuddy/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          git fetch --no-tags upstream "refs/tags/$tag"
+          release=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git fetch --no-tags origin refs/heads/cloud:refs/remotes/origin/cloud
+          if git merge-base --is-ancestor "$release" origin/cloud; then
+            echo "cloud already includes $tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          branch="sync/bambuddy-$tag"
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base cloud --head "$branch" --state all --json number --jq 'length')
+          if [[ "$existing" != 0 ]]; then
+            echo "A review already exists for $tag" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          # Do not rewrite a release branch if someone has changed it.
+          remote=$(git ls-remote --heads origin "refs/heads/$branch" | cut -f1)
+          if [[ -z "$remote" ]]; then
+            git push origin "$release:refs/heads/$branch"
+          elif [[ "$remote" != "$release" ]]; then
+            echo "::error::Release branch differs from upstream tag"
+            exit 1
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base cloud --head "$branch" \
+            --title "Review Bambuddy $tag for cloud" \
+            --body "Upstream release https://github.com/maziggy/bambuddy/releases/tag/$tag. Check cloud login, printer status, AMS mapping and queue recovery before merging."
+          git merge-tree --write-tree origin/cloud "$release" > /dev/null
