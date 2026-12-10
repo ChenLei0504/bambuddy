@@ -306,3 +306,56 @@ describe('ProfilesPage wiring: permissions', () => {
     expect(writes()).toEqual([]);
   });
 });
+
+describe('Cloud printer inventory', () => {
+  it('loads on demand, masks serials and refreshes without registering devices', async () => {
+    const user = userEvent.setup();
+    let reads = 0;
+    server.use(http.get('*/api/v1/cloud/devices', () => {
+      reads++;
+      return HttpResponse.json(reads === 1 ? [
+        { dev_id: 'private7253', name: 'Cloud A1', dev_product_name: 'A1', online: true },
+        { dev_id: 'private0704', name: 'Cloud P1S', dev_model_name: 'P1S', online: false },
+      ] : []);
+    }));
+    render(<ProfilesPage />);
+    const toggle = await screen.findByRole('button', { name: 'Bambu Cloud printers' });
+    expect(reads).toBe(0);
+    await user.click(toggle);
+    expect(await screen.findByText('Cloud A1')).toBeInTheDocument();
+    expect(screen.getByText('P1S · …0704')).toBeInTheDocument();
+    expect(screen.getByText('Online')).toBeInTheDocument();
+    expect(screen.getByText('Offline')).toBeInTheDocument();
+    expect(screen.queryByText(/private7253/)).toBeNull();
+    await user.click(screen.getByText('Bambu Cloud printers · 2 · Read only').parentElement!.querySelector('button')!);
+    expect(await screen.findByText('Bambu Cloud printers · 0 · Read only')).toBeInTheDocument();
+    expect(screen.queryByText('Cloud A1')).toBeNull();
+    expect(writes()).toEqual([]);
+  });
+
+  it('rechecks the cloud login and hides the inventory on expiry', async () => {
+    const user = userEvent.setup();
+    server.use(http.get('*/api/v1/cloud/devices', () => {
+      authenticated = false;
+      return HttpResponse.json({ detail: 'Authentication expired' }, { status: 401 });
+    }));
+    render(<ProfilesPage />);
+    await user.click(await screen.findByRole('button', { name: 'Bambu Cloud printers' }));
+    expect(await screen.findByPlaceholderText('your@email.com')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Bambu Cloud printers' })).toBeNull();
+    expect(writes()).toEqual([]);
+  });
+
+  it('hides upstream error details and lets the user retry', async () => {
+    const user = userEvent.setup();
+    server.use(http.get('*/api/v1/cloud/devices', () =>
+      HttpResponse.json({ detail: 'sensitive upstream detail' }, { status: 502 })));
+    render(<ProfilesPage />);
+    await user.click(await screen.findByRole('button', { name: 'Bambu Cloud printers' }));
+    expect(await screen.findByText('Could not load cloud printers.')).toBeInTheDocument();
+    expect(screen.queryByText(/sensitive upstream detail/)).toBeNull();
+    server.use(http.get('*/api/v1/cloud/devices', () => HttpResponse.json([])));
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(await screen.findByText('Bambu Cloud printers · 0 · Read only')).toBeInTheDocument();
+  });
+});

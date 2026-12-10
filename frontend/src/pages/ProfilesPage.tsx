@@ -43,6 +43,7 @@ import {
   HardDrive,
   ShieldAlert,
 } from 'lucide-react';
+import { CloudPrinters } from '../components/CloudPrinters';
 import { api } from '../api/client';
 import { formatRelativeTime } from '../utils/date';
 import type { SlicerSetting, SlicerSettingsResponse, SlicerSettingDetail, SlicerSettingCreate, Printer, FieldDefinition, Permission } from '../api/client';
@@ -2870,7 +2871,7 @@ export function ProfilesPage() {
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const { showToast } = useToast();
-  const { hasPermission } = useAuth();
+  const { hasPermission, user } = useAuth();
   const [activeTab, setActiveTab] = useState<ProfileTab>('cloud');
   const [lastSyncTime, setLastSyncTime] = useState<Date>();
 
@@ -3008,6 +3009,10 @@ export function ProfilesPage() {
                 {t('profiles.logout')}
               </Button>
             </div>
+          )}
+
+          {status?.is_authenticated && hasPermission('printers:read') && !logoutMutation.isPending && (
+            <CloudPrinters key={JSON.stringify([user?.id, status.region, status.email])} />
           )}
 
           {/* A stored token Bambu has stopped accepting logs the user out of the

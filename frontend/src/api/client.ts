@@ -6641,6 +6641,7 @@ export const api = {
     request<{ interfaces: NetworkInterface[] }>('/settings/network-interfaces'),
 
   // Cloud
+  getCloudDevices: (signal?: AbortSignal) => request<CloudDevice[]>('/cloud/devices', { signal }),
   getCloudStatus: () => request<CloudAuthStatus>('/cloud/status'),
   cloudLogin: (email: string, password: string, region = 'global') =>
     request<CloudLoginResponse>('/cloud/login', {

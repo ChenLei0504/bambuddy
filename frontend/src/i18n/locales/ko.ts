@@ -3909,6 +3909,9 @@ export default {
       },
       noSearchResults: '검색어와 일치하는 프리셋이 없습니다'
     },
+    cloudPrinters: '클라우드 프린터',
+    cloudPrintersReadOnly: '읽기 전용',
+    cloudPrintersError: '프린터를 불러올 수 없습니다.',
     connectedAs: '연결된 계정',
     signInExpiredTitle: 'Bambu 클라우드 로그인이 만료되었습니다',
     signInExpiredBody: 'Bambu Lab이 저장된 토큰을 더 이상 허용하지 않습니다. 클라우드 프로필, MakerWorld 가져오기, 펌웨어 확인을 복구하려면 다시 로그인하세요.',
