@@ -4074,6 +4074,8 @@ export default {
       },
     },
     cloudPrinters: '云端打印机',
+    cloudRegistered: '已添加',
+    cloudStaged: '仅可排队，暂不发送',
     cloudPrintersReadOnly: '仅供查看',
     cloudPrintersError: '无法获取云端打印机列表。',
     connectedAs: '已连接为',

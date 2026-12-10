@@ -3803,9 +3803,9 @@ function PrinterCard({
       </Button>
       {showMenu && (
         <div className="absolute left-0 bottom-full mb-2 w-48 bg-bambu-dark-secondary border border-bambu-dark-tertiary rounded-lg shadow-lg z-20">
-          <button
+          <button disabled={printer.is_cloud}
             className={`w-full px-4 py-2 text-left text-sm flex items-center gap-2 ${
-              hasPermission('printers:update')
+              !printer.is_cloud && hasPermission('printers:update')
                 ? 'hover:bg-bambu-dark-tertiary'
                 : 'opacity-50 cursor-not-allowed'
             }`}
@@ -4080,7 +4080,9 @@ function PrinterCard({
                   pill renders — matches the backend default and prevents test
                   fixtures (or stale clients) from accidentally tripping the
                   maintenance UI. */}
-              {printer.is_active === false ? (
+              {printer.is_cloud ? (
+                <span className="text-xs text-bambu-green">Open Bamboo</span>
+              ) : printer.is_active === false ? (
                 <span
                   className="flex items-center gap-1.5 px-2 py-1 rounded-full text-xs bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-400"
                   title={t('printers.maintenance.subtitle')}
@@ -4358,7 +4360,9 @@ function PrinterCard({
 
         {/* Status — see the equivalent defensive `=== false` check on the
             header pill above for why this is not `!printer.is_active`. */}
-        {printer.is_active === false ? (
+        {printer.is_cloud ? (
+          <div className="p-3 text-sm text-bambu-gray">{t('profiles.cloudStaged')}</div>
+        ) : printer.is_active === false ? (
           // Maintenance mode (#1476) — replaces the cover/progress container
           // so the card keeps the same height. Renders for both compact and
           // expanded view modes so the printer stays visible but plainly

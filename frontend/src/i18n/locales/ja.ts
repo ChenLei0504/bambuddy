@@ -4087,6 +4087,8 @@ export default {
       },
     },
     cloudPrinters: 'クラウドのプリンター',
+    cloudRegistered: '追加済み',
+    cloudStaged: 'キューへの追加のみ・印刷無効',
     cloudPrintersReadOnly: '閲覧のみ',
     cloudPrintersError: 'プリンターを取得できませんでした。',
     connectedAs: '接続中:',

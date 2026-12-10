@@ -4090,6 +4090,8 @@ export default {
       },
     },
     cloudPrinters: 'Bambu Cloud yazıcıları',
+    cloudRegistered: 'Zaten eklendi',
+    cloudStaged: 'Yalnızca kuyruk · Yazdırma devre dışı',
     cloudPrintersReadOnly: 'Salt okunur',
     cloudPrintersError: 'Yazıcılar yüklenemedi.',
     connectedAs: 'Bağlı kullanıcı',

@@ -4074,6 +4074,8 @@ export default {
       },
     },
     cloudPrinters: 'Impressoras da Bambu Cloud',
+    cloudRegistered: 'Já adicionada',
+    cloudStaged: 'Apenas fila · Impressão desativada',
     cloudPrintersReadOnly: 'Somente leitura',
     cloudPrintersError: 'Falha ao carregar impressoras.',
     connectedAs: 'Conectado como',

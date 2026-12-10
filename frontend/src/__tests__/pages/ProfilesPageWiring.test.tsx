@@ -308,6 +308,26 @@ describe('ProfilesPage wiring: permissions', () => {
 });
 
 describe('Cloud printer inventory', () => {
+  it('imports only the selected serial and refreshes the shared printer registry', async () => {
+    const user = userEvent.setup();
+    const printer = { id: 42, serial_number: 'TEST123', is_cloud: true, is_active: false, name: 'Workshop' };
+    let imported = false;
+    server.use(
+      http.get('*/api/v1/cloud/devices', () => HttpResponse.json([{ dev_id: 'TEST123', name: 'Workshop', online: true }])),
+      http.get('*/api/v1/printers/', () => HttpResponse.json(imported ? [printer] : [])),
+      http.post('*/api/v1/cloud/devices/TEST123/import', async ({ request }) => {
+        await record(request);
+        imported = true;
+        return HttpResponse.json(printer, { status: 201 });
+      }),
+    );
+    render(<ProfilesPage />);
+    await user.click(await screen.findByRole('button', { name: 'Bambu Cloud printers' }));
+    await user.click(await screen.findByRole('button', { name: 'Add Printer' }));
+    expect(await screen.findByText('Already added')).toBeInTheDocument();
+    expect(writes()).toEqual([{ method: 'POST', path: '/api/v1/cloud/devices/TEST123/import', body: null }]);
+  });
+
   it('loads on demand, masks serials and refreshes without registering devices', async () => {
     const user = userEvent.setup();
     let reads = 0;
@@ -327,8 +347,8 @@ describe('Cloud printer inventory', () => {
     expect(screen.getByText('Online')).toBeInTheDocument();
     expect(screen.getByText('Offline')).toBeInTheDocument();
     expect(screen.queryByText(/private7253/)).toBeNull();
-    await user.click(screen.getByText('Bambu Cloud printers · 2 · Read only').parentElement!.querySelector('button')!);
-    expect(await screen.findByText('Bambu Cloud printers · 0 · Read only')).toBeInTheDocument();
+    await user.click(screen.getByText('Bambu Cloud printers · 2 · Queue only · Printing disabled').parentElement!.querySelector('button')!);
+    expect(await screen.findByText('Bambu Cloud printers · 0 · Queue only · Printing disabled')).toBeInTheDocument();
     expect(screen.queryByText('Cloud A1')).toBeNull();
     expect(writes()).toEqual([]);
   });
@@ -369,6 +389,6 @@ describe('Cloud printer inventory', () => {
     expect(screen.queryByText(/sensitive upstream detail/)).toBeNull();
     server.use(http.get('*/api/v1/cloud/devices', () => HttpResponse.json([])));
     await user.click(screen.getByRole('button', { name: 'Retry' }));
-    expect(await screen.findByText('Bambu Cloud printers · 0 · Read only')).toBeInTheDocument();
+    expect(await screen.findByText('Bambu Cloud printers · 0 · Queue only · Printing disabled')).toBeInTheDocument();
   });
 });

@@ -6009,6 +6009,7 @@ async def _run_migrations(conn):
     # Migration: a printer's place in the pick order of "Any model" jobs (#2915).
     # Nullable: no printer has one until the order setting is "priority" and one is set.
     await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN dispatch_priority INTEGER")
+    await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN is_cloud BOOLEAN NOT NULL DEFAULT FALSE")
 
     # Migration: when each spool was last dried, at what temperature and for
     # how long (#2863). Nullable: no spool has a drying record until one ends.

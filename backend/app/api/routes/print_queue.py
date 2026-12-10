@@ -1242,11 +1242,14 @@ async def add_to_queue(
         # to its creator's printers, and a key may be limited to fewer of them.
         ensure_model_target_allowed(current_user, printer_scope)
 
-    # Validate printer exists (if assigned)
+    # Cloud targets use the same persisted queue but cannot dispatch through LAN.
+    cloud_target = False
     if data.printer_id is not None:
         printer_scope.ensure(data.printer_id)
-        result = await db.execute(select(Printer).where(Printer.id == data.printer_id))
-        if not result.scalar_one_or_none():
+        printer = await db.get(Printer, data.printer_id)
+        if printer is not None:
+            cloud_target = printer.is_cloud
+        else:
             raise HTTPException(400, "Printer not found")
 
     # Validate target_model has active printers. Skipped for cross-model items:
@@ -1524,7 +1527,7 @@ async def add_to_queue(
             auto_off_after=data.auto_off_after,
             # Without queue:start_unreviewed the job waits for someone to
             # start it, whatever the request asked for (#1620)
-            manual_start=data.manual_start or review_required,
+            manual_start=cloud_target or data.manual_start or review_required,
             skip_filament_check=data.skip_filament_check,
             ams_mapping=ams_mapping_json,
             nozzle_rack_choice=nozzle_rack_choice_json,
@@ -1703,6 +1706,11 @@ async def bulk_update_queue_items(
         # the validations above are awaited, and a scheduler worker may have
         # claimed the row (or it stopped being pending) meanwhile. Nothing on
         # this row has been changed yet, so skipping it leaves it as it is.
+        if rebinds or item_update_data.get("manual_start") is False:
+            target = item_update_data.get("printer_id", item.printer_id)
+            if target and await db.scalar(select(Printer.is_cloud).where(Printer.id == target)):
+                item_update_data["manual_start"] = True
+
         current = (
             await db.execute(
                 select(PrintQueueItem.status, PrintQueueItem.dispatching_at).where(PrintQueueItem.id == item.id)
@@ -2588,6 +2596,9 @@ async def update_queue_item(
             update_data["plate_id"],
         )
 
+    if new_printer_id and await db.scalar(select(Printer.is_cloud).where(Printer.id == new_printer_id)):
+        update_data["manual_start"] = True
+
     # Re-check the dispatch claim right before mutating (#2615). Several awaited
     # validations ran since the guard above, and a scheduler worker may have
     # claimed the row in that gap. A fresh read (item isn't dirty yet, so no
@@ -3106,6 +3117,8 @@ async def start_queue_item(
             raise HTTPException(403, "You can only start your own queue items")
     if not may_start_queue_item(user, can_modify_all, item.created_by_id):
         raise HTTPException(403, _AWAITING_REVIEW)
+    if item.printer and item.printer.is_cloud:
+        raise HTTPException(409, "Cloud printing is not enabled. The job remains staged.")
     if item.printer_id is None and item.target_model:
         # The scheduler picks from the creator's printers, which a limited key
         # may not reach (and claiming an unowned job makes the owner creator).

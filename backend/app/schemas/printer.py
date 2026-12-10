@@ -196,6 +196,7 @@ class PrinterUpdate(IgnoresNullForRequiredColumns):
 
 
 class PrinterResponse(PrinterBase):
+    is_cloud: bool = False
     wled_config: WLEDStoredConfig | None = None
     id: int
     is_active: bool

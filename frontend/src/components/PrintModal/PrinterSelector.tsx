@@ -1,3 +1,4 @@
+import { useTranslation } from 'react-i18next';
 import { useState, useMemo } from 'react';
 import { useQueryClient, useQueries } from '@tanstack/react-query';
 import {
@@ -238,14 +239,16 @@ export function PrinterSelector({
   // State for showing all printers vs only matching model
   const [showAllPrinters, setShowAllPrinters] = useState(false);
 
-  // Filter printers based on showInactive flag
-  const activePrinters = showInactive ? printers : printers.filter((p) => p.is_active);
+  const { t } = useTranslation();
+  // Staged cloud targets are selectable explicitly, never by the automatic model picker.
+  const activePrinters = printers.filter(p => p.is_cloud ? assignmentMode === 'printer' : showInactive || p.is_active);
 
   // Fetch printer statuses to determine busy/idle state
   const statusQueries = useQueries({
     queries: activePrinters.map((printer) => ({
       queryKey: ['printerStatus', printer.id],
       queryFn: () => api.getPrinterStatus(printer.id),
+      enabled: !printer.is_cloud,
       staleTime: 5000,
     })),
   });
@@ -301,6 +304,7 @@ export function PrinterSelector({
   // Get unique models from available printers (for model-based assignment)
   const uniqueModels = useMemo(() => {
     const models = activePrinters
+      .filter(p => !p.is_cloud)
       .map(p => p.model)
       .filter((m): m is string => Boolean(m));
     return [...new Set(models)].sort();
@@ -351,7 +355,10 @@ export function PrinterSelector({
       if (selectedPrinterIds.includes(printerId)) {
         onMultiSelect(selectedPrinterIds.filter((id) => id !== printerId));
       } else {
-        onMultiSelect([...selectedPrinterIds, printerId]);
+        // A default LAN selection must not be dispatched alongside a staged cloud job.
+        const cloud = !!printers.find(p => p.id === printerId)?.is_cloud;
+        const sameTransport = selectedPrinterIds.filter(id => !!printers.find(p => p.id === id)?.is_cloud === cloud);
+        onMultiSelect([...sameTransport, printerId]);
       }
     } else {
       onMultiSelect([printerId]);
@@ -539,7 +546,8 @@ export function PrinterSelector({
               : `${selectedCount} printer${selectedCount !== 1 ? 's' : ''} selected`}
           </span>
           <div className="flex gap-2">
-            {selectedCount < displayPrinters.length && (
+            {selectedCount < displayPrinters.length
+              && !(displayPrinters.some(p => p.is_cloud) && displayPrinters.some(p => !p.is_cloud)) && (
               <button
                 type="button"
                 onClick={handleSelectAll}
@@ -568,7 +576,7 @@ export function PrinterSelector({
         const hasOverride = mappingResult && !mappingResult.config.useDefault;
         const busy = isPrinterBusy(printer.id);
         const disabled = disableBusy && busy;
-        const stateLabel = getPrinterStateLabel(printer.id);
+        const stateLabel = printer.is_cloud ? null : getPrinterStateLabel(printer.id);
 
         return (
           <div key={printer.id}>
@@ -583,7 +591,7 @@ export function PrinterSelector({
                   : selected
                   ? 'border-bambu-green bg-bambu-green/10'
                   : 'border-bambu-dark-tertiary bg-bambu-dark hover:border-bambu-gray'
-              } ${!printer.is_active ? 'opacity-60' : ''}`}
+              } ${!printer.is_active && !printer.is_cloud ? 'opacity-60' : ''}`}
             >
               <div
                 className={`p-2 rounded-lg ${
@@ -599,10 +607,10 @@ export function PrinterSelector({
               <div className="text-left flex-1">
                 <p className={`font-medium ${disabled ? 'text-bambu-gray' : 'text-white'}`}>
                   {printer.name}
-                  {!printer.is_active && <span className="text-bambu-gray text-xs ml-2">(inactive)</span>}
+                  {!printer.is_active && !printer.is_cloud && <span className="text-bambu-gray text-xs ml-2">(inactive)</span>}
                 </p>
                 <p className="text-xs text-bambu-gray">
-                  {printer.model || 'Unknown model'} • {printer.ip_address}
+                  {printer.model || 'Unknown model'} • {printer.is_cloud ? 'Open Bamboo · ' + t('profiles.cloudStaged') : printer.ip_address}
                 </p>
               </div>
               {stateLabel && (

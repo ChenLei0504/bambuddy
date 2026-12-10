@@ -4089,6 +4089,8 @@ export default {
       },
     },
     cloudPrinters: 'Impresoras de Bambu Cloud',
+    cloudRegistered: 'Ya añadida',
+    cloudStaged: 'Solo cola · Impresión desactivada',
     cloudPrintersReadOnly: 'Solo lectura',
     cloudPrintersError: 'No se pudieron cargar las impresoras.',
     connectedAs: 'Conectado como',

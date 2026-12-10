@@ -4074,6 +4074,8 @@ export default {
       },
     },
     cloudPrinters: '雲端印表機',
+    cloudRegistered: '已新增',
+    cloudStaged: '僅可排隊，暫不傳送',
     cloudPrintersReadOnly: '僅供檢視',
     cloudPrintersError: '無法取得雲端印表機清單。',
     connectedAs: '已連線為',

@@ -4119,6 +4119,8 @@ export default {
       },
     },
     cloudPrinters: 'Bambu Cloud printers',
+    cloudRegistered: 'Already added',
+    cloudStaged: 'Queue only · Printing disabled',
     cloudPrintersReadOnly: 'Read only',
     cloudPrintersError: 'Could not load cloud printers.',
     connectedAs: 'Connected as',

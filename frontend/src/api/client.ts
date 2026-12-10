@@ -465,6 +465,7 @@ export interface WLEDConnectionInfo {
 
 export interface Printer {
   id: number;
+  is_cloud?: boolean;
   name: string;
   serial_number: string;
   ip_address: string;
@@ -6648,6 +6649,8 @@ export const api = {
     request<{ interfaces: NetworkInterface[] }>('/settings/network-interfaces'),
 
   // Cloud
+  importCloudPrinter: (serial: string) =>
+    request<Printer>('/cloud/devices/' + encodeURIComponent(serial) + '/import', { method: 'POST' }),
   getCloudDevices: (signal?: AbortSignal) => request<CloudDevice[]>('/cloud/devices', { signal }),
   getCloudStatus: () => request<CloudAuthStatus>('/cloud/status'),
   cloudLogin: (email: string, password: string, region = 'global') =>

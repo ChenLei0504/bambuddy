@@ -13,6 +13,7 @@ from typing import Literal
 from fastapi import APIRouter, Body, Depends, Header, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.app.core import database
@@ -27,6 +28,7 @@ from backend.app.core.database import get_db
 from backend.app.core.permissions import Permission
 from backend.app.core.tasks import spawn_background_task
 from backend.app.models.api_key import APIKey
+from backend.app.models.printer import Printer
 from backend.app.models.settings import Settings
 from backend.app.models.user import User
 from backend.app.schemas.cloud import (
@@ -44,15 +46,15 @@ from backend.app.schemas.cloud import (
     SlicerSettingsResponse,
     SlicerSettingUpdate,
 )
+from backend.app.schemas.printer import PrinterResponse
 from backend.app.services.bambu_cloud import (
-    BAMBU_API_BASE_CN,
     _SLICER_API_VERSION,
+    BAMBU_API_BASE_CN,
     BambuCloudAuthError,
     BambuCloudError,
     BambuCloudService,
     invalidate_validation_cache,
 )
-from backend.app.services.obn_status import read_status
 
 # Credential read/write lives in the services layer so feature packages can
 # consume it without importing the route layer. Imported here for this
@@ -69,7 +71,9 @@ from backend.app.services.bambu_cloud_credentials import (
     is_cloud_token_invalid,
     mark_cloud_token_invalid,
 )
+from backend.app.services.obn_status import read_status
 from backend.app.utils.filament_ids import filament_id_to_setting_id
+from backend.app.utils.printer_models import normalize_printer_model, normalize_printer_model_id
 
 logger = logging.getLogger(__name__)
 
@@ -1097,6 +1101,48 @@ async def get_devices(
         raise HTTPException(status_code=502, detail=str(e))
     finally:
         await cloud.close()
+
+
+@router.post("/devices/{serial}/import", response_model=PrinterResponse, status_code=201)
+async def import_cloud_printer(
+    serial: str,
+    db: AsyncSession = Depends(get_db, scope="function"),
+    current_user: User | None = cloud_caller(Permission.PRINTERS_READ, Permission.PRINTERS_CREATE),
+):
+    """Register one bound device as a staged queue target. Never replace a LAN printer."""
+    serial = serial.strip().upper()
+    if not serial.isascii() or not serial.isalnum() or len(serial) > 50:
+        raise HTTPException(400, "Invalid printer serial")
+    # Re-read the binding on every import. Never trust model/name or credentials from the browser.
+    devices = await get_devices(db=db, current_user=current_user)
+    device = next((d for d in devices if d.dev_id.strip().upper() == serial), None)
+    if device is None:
+        raise HTTPException(404, "Printer is not bound to this account")
+    model = normalize_printer_model_id(normalize_printer_model(device.dev_model_name or device.dev_product_name))
+    if await db.scalar(select(Printer.id).where(Printer.serial_number == serial)):
+        raise HTTPException(409, "Printer already registered")
+    # Reserved, non-routable hostname satisfies the legacy mandatory host field.
+    # Keep out of LAN discovery, model dispatch and automatic connection at startup.
+    printer = Printer(
+        name=(device.name.strip() or model or serial)[:100],
+        serial_number=serial,
+        model=model[:50] if model else None,
+        is_cloud=True,
+        is_active=False,
+        auto_archive=False,
+        ip_address="open-bamboo.invalid",
+        access_code="",
+    )
+    db.add(printer)
+    try:
+        await db.commit()
+    except IntegrityError:
+        await db.rollback()
+        if await db.scalar(select(Printer.id).where(Printer.serial_number == serial)):
+            raise HTTPException(409, "Printer already registered") from None
+        raise
+    await db.refresh(printer)
+    return printer
 
 
 @router.get("/firmware-updates", response_model=FirmwareUpdatesResponse)

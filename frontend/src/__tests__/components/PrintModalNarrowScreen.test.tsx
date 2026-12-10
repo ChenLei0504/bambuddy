@@ -244,3 +244,27 @@ describe('custom slot mapping of one of several printers, on a narrow screen', (
     }
   });
 });
+
+it('offers staged cloud printers but excludes inactive LAN printers', () => {
+  const choose = vi.fn();
+  const printers = [
+    { id: 41, name: 'Cloud A1', model: 'A1', is_active: false, is_cloud: true },
+    { id: 42, name: 'Inactive LAN', model: 'A1', is_active: false },
+  ] as Printer[];
+  render(<PrinterSelector printers={printers} selectedPrinterIds={[]} onMultiSelect={choose} allowMultiple />);
+  expect(screen.queryByText('Inactive LAN')).toBeNull();
+  expect(screen.getByText(/Queue only/)).toBeInTheDocument();
+  fireEvent.click(screen.getByText('Cloud A1'));
+  expect(choose).toHaveBeenCalledWith([41]);
+});
+
+it('drops a preselected LAN printer when switching to a staged cloud target', () => {
+  const choose = vi.fn();
+  const printers = [
+    { id: 41, name: 'Cloud A1', model: 'A1', is_active: false, is_cloud: true },
+    { id: 42, name: 'LAN A1', model: 'A1', is_active: true },
+  ] as Printer[];
+  render(<PrinterSelector printers={printers} selectedPrinterIds={[42]} onMultiSelect={choose} allowMultiple />);
+  fireEvent.click(screen.getByText('Cloud A1'));
+  expect(choose).toHaveBeenCalledWith([41]);
+});

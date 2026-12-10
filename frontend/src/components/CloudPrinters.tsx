@@ -1,9 +1,10 @@
 import { useEffect, useId, useState } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { ChevronDown, Printer, RefreshCw } from 'lucide-react';
 import { api, ApiError, type CloudDevice } from '../api/client';
 import { Button } from './Button';
+import { useAuth } from '../contexts/AuthContext';
 
 export function CloudPrinters() {
   const { t } = useTranslation();
@@ -29,6 +30,11 @@ function DeviceList() {
   const { t } = useTranslation();
   const client = useQueryClient();
   const viewId = useId();
+  const { hasPermission } = useAuth();
+  const canImport = hasPermission('printers:create');
+  const { data: printers } = useQuery({
+    queryKey: ['printers'], queryFn: api.getPrinters, enabled: canImport,
+  });
   const { data, dataUpdatedAt, isFetching, error, refetch } = useQuery({
     queryKey: ['boundCloudPrinters', viewId],
     queryFn: async ({ signal }) => {
@@ -50,7 +56,7 @@ function DeviceList() {
       <div className="flex items-center justify-between gap-2">
         <span>
           {isFetching ? t('common.loading') : error ? t('profiles.cloudPrintersError')
-            : <>{t('profiles.cloudPrinters')} · {data?.length ?? 0} · {t('profiles.cloudPrintersReadOnly')}</>}
+            : <>{t('profiles.cloudPrinters')} · {data?.length ?? 0} · {canImport ? t('profiles.cloudStaged') : t('profiles.cloudPrintersReadOnly')}</>}
         </span>
         <Button size="sm" variant="secondary" disabled={isFetching} onClick={() => refetch()}>
           <RefreshCw className="h-4 w-4" />
@@ -66,6 +72,9 @@ function DeviceList() {
                 <div className="text-xs">
                   {device.dev_product_name || device.dev_model_name} · …{device.dev_id.slice(-4)}
                 </div>
+                {canImport && (
+                  <Registration serial={device.dev_id} registered={!!printers?.some(p => p.serial_number === device.dev_id.toUpperCase())} />
+                )}
                 {device.online && device.telemetry && (
                   <Telemetry key={dataUpdatedAt} info={device.telemetry} received={dataUpdatedAt} />
                 )}
@@ -106,6 +115,32 @@ function Telemetry({ info, received }: { info: NonNullable<CloudDevice['telemetr
         info.nozzle != null && t('printers.temperatures.nozzle') + ' ' + info.nozzle + ' °C',
         info.bed != null && t('printers.temperatures.bed') + ' ' + info.bed + ' °C',
       ].filter(Boolean).join(' · ')}</div>
+    </div>
+  );
+}
+
+function Registration({ serial, registered }: { serial: string; registered: boolean }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const add = useMutation({
+    mutationFn: api.importCloudPrinter,
+    retry: false,
+    onSuccess: () => client.invalidateQueries({ queryKey: ['printers'] }),
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 401) {
+        void client.invalidateQueries({ queryKey: ['cloudStatus'] });
+      }
+    },
+  });
+  if (registered || add.isSuccess || (add.error instanceof ApiError && add.error.status === 409)) {
+    return <span className="text-xs text-bambu-green">{t('profiles.cloudRegistered')}</span>;
+  }
+  return (
+    <div className="mt-2">
+      <Button size="sm" variant="secondary" disabled={add.isPending} onClick={() => add.mutate(serial)}>
+        {t('printers.addPrinter')}
+      </Button>
+      {add.isError && <div role="alert" className="text-red-400">{t('common.error')} · {t('common.retry')}</div>}
     </div>
   );
 }

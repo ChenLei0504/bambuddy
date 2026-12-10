@@ -4119,6 +4119,8 @@ export default {
       },
     },
     cloudPrinters: 'Drukarki Bambu Cloud',
+    cloudRegistered: 'Już dodano',
+    cloudStaged: 'Tylko kolejka · Drukowanie wyłączone',
     cloudPrintersReadOnly: 'Tylko odczyt',
     cloudPrintersError: 'Nie udało się pobrać drukarek.',
     connectedAs: 'Połączono jako',

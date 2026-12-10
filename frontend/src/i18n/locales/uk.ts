@@ -4114,6 +4114,8 @@ export default {
       },
     },
     cloudPrinters: 'Принтери Bambu Cloud',
+    cloudRegistered: 'Уже додано',
+    cloudStaged: 'Лише черга · Друк вимкнено',
     cloudPrintersReadOnly: 'Лише читання',
     cloudPrintersError: 'Не вдалося завантажити принтери.',
     connectedAs: "Підключено як",

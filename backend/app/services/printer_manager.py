@@ -814,6 +814,8 @@ class PrinterManager:
 
     async def connect_printer(self, printer: Printer) -> bool:
         """Connect to a printer."""
+        if printer.is_cloud is True:
+            return False
         if printer.id in self._clients:
             self.disconnect_printer(printer.id)
 

@@ -3910,6 +3910,8 @@ export default {
       noSearchResults: '검색어와 일치하는 프리셋이 없습니다'
     },
     cloudPrinters: '클라우드 프린터',
+    cloudRegistered: '이미 추가됨',
+    cloudStaged: '대기열 추가만 가능 · 인쇄 비활성화',
     cloudPrintersReadOnly: '읽기 전용',
     cloudPrintersError: '프린터를 불러올 수 없습니다.',
     connectedAs: '연결된 계정',

@@ -899,7 +899,7 @@ export function PrintModal({
     if (preferred && !defaultPrinterOffered.current) {
       defaultPrinterOffered.current = true;
       setSelectedPrinters([preferred.id]);
-    } else if (activePrinters.length === 1) {
+    } else if (activePrinters.length === 1 && !printers?.some(p => p.is_cloud)) {
       setSelectedPrinters([activePrinters[0].id]);
     }
   }, [mode, printers, selectedPrinters.length, settings?.default_printer_id, isCrossModel, assignmentMode, selectorModel, sourceDetailsPending]);

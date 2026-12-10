@@ -4117,6 +4117,8 @@ export default {
       },
     },
     cloudPrinters: 'Bambu Cloud-printers',
+    cloudRegistered: 'Al toegevoegd',
+    cloudStaged: 'Alleen wachtrij · Afdrukken uitgeschakeld',
     cloudPrintersReadOnly: 'Alleen lezen',
     cloudPrintersError: 'Laden van printers mislukt.',
     connectedAs: 'Verbonden als',

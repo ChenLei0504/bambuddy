@@ -488,6 +488,10 @@ async def update_printer(
         raise HTTPException(404, "Printer not found")
 
     update_data = printer_data.model_dump(exclude_unset=True)
+    if printer.is_cloud and (
+        update_data.get("is_active") or {"ip_address", "access_code", "serial_number"} & update_data.keys()
+    ):
+        raise HTTPException(409, "Cloud printers cannot be configured as LAN printers")
 
     # Groups can be given a location (#1727), so moving a printer between
     # locations changes who can reach it. That is an access change and only an

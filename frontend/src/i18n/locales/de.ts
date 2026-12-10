@@ -4087,6 +4087,8 @@ export default {
       },
     },
     cloudPrinters: 'Bambu Cloud-Drucker',
+    cloudRegistered: 'Bereits hinzugefügt',
+    cloudStaged: 'Nur Warteschlange · Druck deaktiviert',
     cloudPrintersReadOnly: 'Nur Lesen',
     cloudPrintersError: 'Cloud-Drucker konnten nicht geladen werden.',
     connectedAs: 'Verbunden als',

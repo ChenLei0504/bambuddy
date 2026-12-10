@@ -4149,6 +4149,8 @@ errors: {
       },
     },
     cloudPrinters: 'Bambu Cloud-skrivare',
+    cloudRegistered: 'Redan tillagd',
+    cloudStaged: 'Endast kö · Utskrift avstängd',
     cloudPrintersReadOnly: 'Skrivskyddad',
     cloudPrintersError: 'Kunde inte läsa in skrivare.',
     connectedAs: 'Ansluten som',

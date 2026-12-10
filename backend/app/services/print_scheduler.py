@@ -9271,6 +9271,10 @@ class PrintScheduler:
             await self._power_off_if_needed(db, item)
             return
 
+        if printer.is_cloud is True:
+            await self._fail_dispatch(db, item, "Cloud printing is not enabled")
+            return
+
         # Check printer is connected
         if not printer_manager.is_connected(item.printer_id):
             if not await self._fail_dispatch(db, item, "Printer not connected"):
