@@ -2229,6 +2229,38 @@ describe('SettingsPage', () => {
       expect(document.getElementById('card-plate')).toBeNull();
     });
 
+    it('saves separate G-code settings for two printers of one model', async () => {
+      let saved = JSON.stringify({ A1: { start_gcode: '', end_gcode: 'model default' } });
+      server.use(
+        http.get('/api/v1/printers/', () => HttpResponse.json([
+          { id: 1, name: 'First', model: 'A1', serial_number: 'ABC1234' },
+          { id: 2, name: 'Second', model: 'A1', serial_number: 'XYZ5678' },
+        ])),
+        http.get('/api/v1/settings/', () => HttpResponse.json({ ...mockSettings, gcode_snippets: saved })),
+        http.put('/api/v1/settings/', async ({ request }) => {
+          const body = await request.json() as { gcode_snippets?: string };
+          if (body.gcode_snippets != null) saved = body.gcode_snippets;
+          return HttpResponse.json({ ...mockSettings, ...body, gcode_snippets: saved });
+        }),
+      );
+      window.history.replaceState({}, '', '/settings?tab=queue#card-gcode');
+      render(<SettingsPage />);
+      const first = await screen.findByLabelText('First · 1234');
+      await userEvent.selectOptions(first, 'custom');
+      await waitFor(() => expect(JSON.parse(saved)['@device:ABC1234'].mode).toBe('custom'));
+      const end = document.querySelectorAll('#card-gcode textarea')[3];
+      fireEvent.change(end, { target: { value: 'first only' } });
+      fireEvent.blur(end);
+      await waitFor(() => expect(JSON.parse(saved)['@device:ABC1234'].end_gcode).toBe('first only'));
+      const second = screen.getByLabelText('Second · 5678');
+      await userEvent.selectOptions(second, 'disabled');
+      await waitFor(() => expect(JSON.parse(saved)['@device:XYZ5678'].mode).toBe('disabled'));
+      expect(JSON.parse(saved).A1.end_gcode).toBe('model default');
+      await userEvent.selectOptions(first, 'inherit');
+      await waitFor(() => expect(JSON.parse(saved)['@device:ABC1234']).toBeUndefined());
+      expect(JSON.parse(saved)['@device:XYZ5678'].mode).toBe('disabled');
+    });
+
     it('opens the sub-tab holding the card an old link names', async () => {
       window.history.replaceState({}, '', '/settings?tab=queue#card-gcode');
       render(<SettingsPage />);

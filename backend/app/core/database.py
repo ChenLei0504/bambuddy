@@ -6293,6 +6293,8 @@ async def _run_migrations(conn):
     # no default -- identical DDL on SQLite and Postgres.
     await _safe_execute(conn, "ALTER TABLE print_log_entries ADD COLUMN pending_charge TEXT")
 
+    await _safe_execute(conn, "ALTER TABLE print_queue ADD COLUMN cloud_plate_action VARCHAR(12)")
+
     # Migration: per-printer plate changer capacity (#3575). NULL capacity keeps
     # counting off, so existing printers behave as before.
     await _safe_execute(conn, "ALTER TABLE printers ADD COLUMN plate_capacity INTEGER")

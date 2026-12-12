@@ -1847,6 +1847,42 @@ def _inject_start_at_marker(content: str, snippet: str) -> str:
     return content[:line_start] + snippet.rstrip("\n") + "\n" + content[line_start:]
 
 
+def _inject_a1_y40(content: str, snippet: str) -> str:
+    """Y40 must run after parking, before the A1 finish sound and motor release."""
+    def unique(pattern, text):
+        matches = list(re.finditer(pattern, text, re.MULTILINE | re.IGNORECASE))
+        if len(matches) != 1:
+            raise ValueError("Missing or ambiguous A1 Y40 anchor")
+        return matches[0]
+
+    begin = unique(r"^; EXECUTABLE_BLOCK_START[ \t\r]*$", content).end()
+    end = unique(r"^; EXECUTABLE_BLOCK_END[ \t\r]*$", content).start()
+    unique(r"^; printer_model = Bambu Lab A1[ \t\r]*$", content[:begin])
+    unique(r"^; nozzle_diameter = 0\.40*[ \t\r]*$", content[:begin])
+    body = content[begin:end]
+    if re.search(r"(?im)^[ \t]*;[ \t]*(?:start change plate|BB-A1-Y40)", body):
+        raise ValueError("Plate change already present")
+    anchor = unique(
+        r"^M1002 set_gcode_claim_speed_level[ \t]*:[ \t]*0[ \t\r]*\n[ \t\r\n]*"
+        r"(?P<sound>;=+[ \t]*printer finish[ \t]+sound[ \t]*=+[ \t\r]*$)", body,
+    ).start("sound")
+    commands = [line.split(";")[0].strip() for line in body[:anchor].splitlines()]
+    commands = [line for line in commands if line]
+    park = next((i for i in range(len(commands)-1, -1, -1)
+                 if re.fullmatch(r"G1 X-48 Y180 F3600", commands[i])), -1)
+    if park < 1 or commands[park-1] != "G90" or not all(
+        cmd.split()[0] in {"M220", "M201.2", "M73.2", "M1002"} for cmd in commands[park+1:]
+    ):
+        raise ValueError("Unrecognized A1 park sequence")
+    if not {"M104 S0", "M140 S0"}.issubset(commands[:park]):
+        raise ValueError("Missing heater shutdown")
+    unique(r"^M18 X Y Z[ \t\r]*$", body[anchor:])
+    if not snippet.strip().endswith(";end change plate") or re.search(r"(?m)^\s*:", snippet):
+        raise ValueError("Incomplete or malformed Y40 snippet")
+    offset = begin + anchor
+    return content[:offset] + snippet.strip() + "\n\n" + content[offset:]
+
+
 def _inject_end_before_marker(content: str, snippet: str) -> str:
     """Insert snippet immediately before `; EXECUTABLE_BLOCK_END`.
 
@@ -1925,7 +1961,12 @@ def inject_gcode_into_3mf(
             if end_gcode:
                 resolved = _substitute_placeholders(end_gcode, header)
                 logger.debug("G-code injection [%s]: resolved END snippet:\n%s", target_gcode, resolved)
-                gcode_content = _inject_end_before_marker(gcode_content, resolved)
+                from backend.app.services.gcode_snippets import Y40_MARKER
+
+                if Y40_MARKER in resolved:
+                    gcode_content = _inject_a1_y40(gcode_content, resolved)
+                else:
+                    gcode_content = _inject_end_before_marker(gcode_content, resolved)
 
             # The printer validates the plate gcode against an embedded
             # `<plate>.gcode.md5` sidecar (uppercase hex, no trailing newline).

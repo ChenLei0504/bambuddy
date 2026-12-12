@@ -2354,6 +2354,8 @@ function PrinterCard({
   aiLastError?: string | null;
   aiLastErrorCode?: string | null;
 }) {
+  const supportsControl = (action: string) => printer.control_capabilities?.includes(action) ?? true;
+  const hasCamera = printer.external_camera_enabled || supportsControl('camera');
   const { t } = useTranslation();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -4314,7 +4316,7 @@ function PrinterCard({
               if (printerBusy || !hasPermission('printers:ams_rfid')) return;
               refreshAmsSlotMutation.mutate({ amsId, slotId });
             }}
-            disabled={printerBusy || isRefreshing || !hasPermission('printers:ams_rfid')}
+            disabled={!supportsControl('rfid') || printerBusy || isRefreshing || !hasPermission('printers:ams_rfid')}
             title={printerBusy ? t('printers.bedJog.disabledWhilePrinting') : !hasPermission('printers:ams_rfid') ? t('printers.permission.noAmsRfid') : undefined}
           >
             <RefreshCw className={`w-[var(--pc-i3,0.75rem)] h-[var(--pc-i3,0.75rem)] ${isRefreshing ? 'animate-spin' : ''}`} />
@@ -4332,7 +4334,7 @@ function PrinterCard({
             if (printerBusy || !hasPermission('printers:control')) return;
             startAmsLoad(amsId, slotId, loadTrayId);
           }}
-          disabled={printerBusy || !hasPermission('printers:control')}
+          disabled={!supportsControl('material') || printerBusy || !hasPermission('printers:control')}
           title={printerBusy ? t('printers.bedJog.disabledWhilePrinting') : !hasPermission('printers:control') ? t('printers.permission.noControl') : undefined}
         >
           <LogIn className="w-[var(--pc-i3,0.75rem)] h-[var(--pc-i3,0.75rem)]" />
@@ -4349,7 +4351,7 @@ function PrinterCard({
             if (printerBusy || !hasPermission('printers:control')) return;
             unloadAmsMutation.mutate({ trayId: loadTrayId });
           }}
-          disabled={printerBusy || !hasPermission('printers:control')}
+          disabled={!supportsControl('material') || printerBusy || !hasPermission('printers:control')}
           title={printerBusy ? t('printers.bedJog.disabledWhilePrinting') : !hasPermission('printers:control') ? t('printers.permission.noControl') : undefined}
         >
           <LogOut className="w-[var(--pc-i3,0.75rem)] h-[var(--pc-i3,0.75rem)]" />
@@ -5210,7 +5212,7 @@ function PrinterCard({
                   // what rebuilds the list, so the print could never get it back.
                   // Exactly one object is the real nothing-to-skip case.
                   const objectCount = status.printable_objects_count ?? 0;
-                  const canSkipObjects = isActivePrint && objectCount !== 1 && hasPermission('printers:control');
+                  const canSkipObjects = supportsControl('skipObjects') && isActivePrint && objectCount !== 1 && hasPermission('printers:control');
 
                   return (
                     <div className="p-2 bg-bambu-dark rounded-[10px] relative overflow-hidden">
@@ -5746,6 +5748,7 @@ function PrinterCard({
               const isRunning = status.state === 'RUNNING';
               const isPaused = status.state === 'PAUSE';
               const isPrinting = isRunning || isPaused;
+              const canControlJob = printer.control_capabilities == null || /^bb-[0-9a-f]{32}$/.test(status.subtask_name ?? '');
               const isControlBusy = stopPrintMutation.isPending || pausePrintMutation.isPending || resumePrintMutation.isPending;
               const unavailablePrintActionClass = 'bg-bambu-dark text-bambu-gray/50 cursor-not-allowed opacity-50';
               const iconControlClass = 'flex h-8 w-8 items-center justify-center rounded-lg text-xs font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed';
@@ -5769,7 +5772,7 @@ function PrinterCard({
                     <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                       <button
                         onClick={() => chamberLightMutation.mutate(!status.chamber_light)}
-                        disabled={!status.connected || chamberLightMutation.isPending || !hasPermission('printers:control')}
+                        disabled={!supportsControl('light') || !status.connected || chamberLightMutation.isPending || !hasPermission('printers:control')}
                         className={`${iconControlClass} ${
                           status.chamber_light
                             ? 'bg-yellow-50 dark:bg-yellow-500/10 text-yellow-700 dark:text-yellow-400 hover:bg-yellow-500/20'
@@ -5829,7 +5832,7 @@ function PrinterCard({
 
                       {/* Movement — compact badge, popover holds XY, Z, and home controls */}
                       {(() => {
-                        const canControl = hasPermission('printers:control');
+                        const canControl = supportsControl('jog') && hasPermission('printers:control');
                         const disabled = isPrinting || !canControl;
                         const jogButtonClass = 'flex h-8 w-8 items-center justify-center rounded bg-indigo-100 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 transition-colors hover:bg-indigo-200 dark:hover:bg-indigo-500/30 disabled:cursor-not-allowed disabled:opacity-50';
                         // Which part the Z axis moves (#1334). The endpoint takes a signed
@@ -6009,7 +6012,7 @@ function PrinterCard({
                       <div className={`inline-flex rounded-lg ${printer.plate_detection_enabled ? 'ring-1 ring-green-500' : ''}`}>
                         <button
                           onClick={handleTogglePlateDetection}
-                          disabled={!status.connected || plateDetectionMutation.isPending || !hasPermission('printers:update')}
+                          disabled={!supportsControl('plateDetection') || !status.connected || plateDetectionMutation.isPending || !hasPermission('printers:update')}
                           className={`${iconControlClass} rounded-r-none ${
                             printer.plate_detection_enabled
                               ? 'bg-green-50 dark:bg-green-500/10 text-green-700 dark:text-green-400 hover:bg-green-500/20'
@@ -6025,7 +6028,7 @@ function PrinterCard({
                         </button>
                         <button
                           onClick={handleOpenPlateManagement}
-                          disabled={!status.connected || isCheckingPlate || !hasPermission('printers:update')}
+                          disabled={!supportsControl('plateDetection') || !status.connected || isCheckingPlate || !hasPermission('printers:update')}
                           className={`flex h-8 w-8 items-center justify-center rounded-r-lg border-l border-bambu-dark-tertiary transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
                             printer.plate_detection_enabled
                               ? 'bg-green-50 dark:bg-green-500/10 text-green-700 dark:text-green-400 hover:bg-green-500/20'
@@ -6047,7 +6050,7 @@ function PrinterCard({
                           <button
                             data-testid="speed-control"
                             onClick={() => setShowSpeedMenu(showSpeedMenu === printer.id ? null : printer.id)}
-                            disabled={!isPrinting || !hasPermission('printers:control')}
+                            disabled={!supportsControl('speed') || !isPrinting || !hasPermission('printers:control')}
                             className={`${iconControlClass} ${
                               isPrinting
                                 ? 'bg-amber-50 dark:bg-amber-500/10 text-amber-700 dark:text-amber-400 hover:bg-amber-500/20'
@@ -6094,7 +6097,7 @@ function PrinterCard({
                     <div className="flex items-center gap-1.5 flex-shrink-0">
                       {/* Pause/Resume button */}
                       {(() => {
-                        const pauseUnavailable = !isPrinting || isControlBusy || !hasPermission('printers:control');
+                        const pauseUnavailable = !canControlJob || !supportsControl(isPaused ? 'resume' : 'pause') || !isPrinting || isControlBusy || !hasPermission('printers:control');
                         return (
                       <button
                         onClick={() => isPaused ? setShowResumeConfirm(true) : setShowPauseConfirm(true)}
@@ -6118,7 +6121,7 @@ function PrinterCard({
 
                       {/* Stop button */}
                       {(() => {
-                        const stopUnavailable = !isPrinting || isControlBusy || !hasPermission('printers:control');
+                        const stopUnavailable = !canControlJob || !supportsControl('stop') || !isPrinting || isControlBusy || !hasPermission('printers:control');
                         return (
                       <button
                         onClick={() => setShowStopConfirm(true)}
@@ -7760,7 +7763,7 @@ function PrinterCard({
                     variant="secondary"
                     size="sm"
                     onClick={() => openCameraIn(cameraViewMode)}
-                    disabled={!status?.connected || !hasPermission('camera:view')}
+                    disabled={!hasCamera || !status?.connected || !hasPermission('camera:view')}
                     title={!hasPermission('camera:view') ? t('printers.permission.noCamera') : (cameraViewMode === 'embedded' ? t('printers.openCameraOverlay') : t('printers.openCameraWindow'))}
                     className={webApp ? footerIconButtonClass : `${footerIconButtonClass} !rounded-r-none`}
                   >
@@ -7777,7 +7780,7 @@ function PrinterCard({
                       const rect = e.currentTarget.getBoundingClientRect();
                       setCameraMenuAnchor({ x: rect.left, y: rect.bottom + 4 });
                     }}
-                    disabled={!status?.connected || !hasPermission('camera:view')}
+                    disabled={!hasCamera || !status?.connected || !hasPermission('camera:view')}
                     title={!hasPermission('camera:view') ? t('printers.permission.noCamera') : t('settings.cameraViewMode')}
                     aria-label={t('settings.cameraViewMode')}
                     // Not footerIconButtonClass plus an override: both widths
@@ -7801,7 +7804,7 @@ function PrinterCard({
                   variant="secondary"
                   size="sm"
                   onClick={() => setShowFileManager(true)}
-                  disabled={!hasPermission('printers:files')}
+                  disabled={!supportsControl('files') || !hasPermission('printers:files')}
                   title={!hasPermission('printers:files') ? t('printers.permission.noFiles') : t('printers.browseFiles')}
                   className={footerIconButtonClass}
                 >
@@ -9881,6 +9884,7 @@ function EditPrinterModal({
 
   // Setup-time pre-flight — same warn-on-save as the Add-Printer dialog, so an
   // edit that breaks connectivity (e.g. a mistyped IP) is caught before save.
+  const cloudManaged = printer.control_capabilities != null;
   const [checkingSave, setCheckingSave] = useState(false);
   const [saveWarning, setSaveWarning] = useState<PrinterDiagnosticResult | null>(null);
 
@@ -9914,12 +9918,12 @@ function EditPrinterModal({
   const doSave = () => {
     const data: Partial<PrinterCreate> = {
       name: form.name,
-      ip_address: form.ip_address,
+      ...(!cloudManaged && { ip_address: form.ip_address }),
       model: form.model || undefined,
       // null clears it; leaving it out kept the old location
       location: form.location.trim() || null,
       auto_archive: form.auto_archive,
-      is_active: form.is_active,
+      ...((!cloudManaged || form.is_active !== printer.is_active) && { is_active: form.is_active }),
       // Empty or 0 turns wear cost off for this printer (#694)
       wear_cost_per_hour: Number(form.wear_cost_per_hour) > 0 ? Number(form.wear_cost_per_hour) : null,
       // Empty clears it; 0 is a real place (first) (#2915)
@@ -9939,7 +9943,7 @@ function EditPrinterModal({
       data.plate_changer_show_count = form.plate_changer_show_count;
     }
     // Only include access_code if it was changed
-    if (form.access_code) {
+    if (!cloudManaged && form.access_code) {
       data.access_code = form.access_code;
     }
     updateMutation.mutate(data);
@@ -9947,6 +9951,10 @@ function EditPrinterModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (cloudManaged) {
+      doSave();
+      return;
+    }
     setCheckingSave(true);
     try {
       const result = await api.diagnoseConnection({
@@ -9986,18 +9994,20 @@ function EditPrinterModal({
                 placeholder={t('printers.modal.myPrinter')}
               />
             </div>
-            <div>
-              <label className="block text-sm text-bambu-gray mb-1">{t('printers.ipAddress')}</label>
-              <input
-                type="text"
-                required
-                pattern="(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)"
-                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
-                value={form.ip_address}
-                onChange={(e) => setCheckedFields({ ip_address: e.target.value })}
-                placeholder={t('printers.modal.hostPlaceholder')}
-              />
-            </div>
+            {!cloudManaged && (
+              <div>
+                <label className="block text-sm text-bambu-gray mb-1">{t('printers.ipAddress')}</label>
+                <input
+                  type="text"
+                  required
+                  pattern="(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)"
+                  className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                  value={form.ip_address}
+                  onChange={(e) => setCheckedFields({ ip_address: e.target.value })}
+                  placeholder={t('printers.modal.hostPlaceholder')}
+                />
+              </div>
+            )}
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.serialNumber')}</label>
               <input
@@ -10008,14 +10018,16 @@ function EditPrinterModal({
               />
               <p className="text-xs text-bambu-gray mt-1">{t('printers.serialCannotBeChanged')}</p>
             </div>
-            <div>
-              <label className="block text-sm text-bambu-gray mb-1">{t('printers.accessCode')}</label>
-              <AccessCodeInput
-                value={form.access_code}
-                onChange={(access_code) => setCheckedFields({ access_code })}
-                placeholder={t('printers.accessCodePlaceholder')}
-              />
-            </div>
+            {!cloudManaged && (
+              <div>
+                <label className="block text-sm text-bambu-gray mb-1">{t('printers.accessCode')}</label>
+                <AccessCodeInput
+                  value={form.access_code}
+                  onChange={(access_code) => setCheckedFields({ access_code })}
+                  placeholder={t('printers.accessCodePlaceholder')}
+                />
+              </div>
+            )}
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.model')}</label>
               <select
@@ -10138,7 +10150,9 @@ function EditPrinterModal({
                 <option value="on">{t('common.on')}</option>
                 <option value="off">{t('common.off')}</option>
               </select>
-              <p className="text-xs text-bambu-gray mt-1">{t('printers.modal.requirePlateClearHelp')}</p>
+              <p className="text-xs text-bambu-gray mt-1">{printer.control_capabilities == null
+                ? t('printers.modal.requirePlateClearHelp')
+                : t('printers.modal.cloudPlateHelp', 'For cloud plate changes, enable global plate confirmation and select Use settings. On always requires confirmation.')}</p>
             </div>
             <div>
               <label htmlFor="edit_plate_capacity" className="block text-sm text-bambu-gray mb-1">
@@ -10314,6 +10328,7 @@ function PowerDropdownItem({
 }
 
 export function PrintersPage() {
+  const cloudPreview = import.meta.env.VITE_CLOUD_PREVIEW === '1';
   const { t } = useTranslation();
   const { resolvedMode, darkAccent, lightAccent } = useTheme();
   const activeAccent = resolvedMode === 'dark' ? darkAccent : lightAccent;
@@ -10441,6 +10456,7 @@ export function PrintersPage() {
   const { data: printers, isLoading } = useQuery({
     queryKey: ['printers'],
     queryFn: api.getPrinters,
+    refetchInterval: cloudPreview ? 10000 : false,
   });
 
   // /#printer-card-<id> (the queue "To do" list, #3615): once the
@@ -11341,7 +11357,7 @@ export function PrintersPage() {
           )}
         </div>
       )}
-      <Button
+      {!cloudPreview && <Button
         onClick={() => setShowAddModal(true)}
         disabled={!hasPermission('printers:create')}
         title={!hasPermission('printers:create') ? t('printers.permission.noAdd') : undefined}
@@ -11349,7 +11365,7 @@ export function PrintersPage() {
       >
         <Plus className="w-4 h-4" />
         {t('printers.addPrinter')}
-      </Button>
+      </Button>}
     </>
   );
 
@@ -11362,6 +11378,9 @@ export function PrintersPage() {
             {t('printers.title')}
           </h1>
           <StatusSummaryBar printers={printers} />
+          {cloudPreview && <p className="text-sm text-bambu-gray mt-2">
+            Open Bamboo · 只读预览 · 自动同步已绑定设备，打印控制已关闭
+          </p>}
         </div>
         <div ref={toolbarRef} className="relative flex items-center gap-2">
           {/* Only show search bar when printers exist */}
@@ -11424,6 +11443,10 @@ export function PrintersPage() {
 
       {isLoading ? (
         <div className="text-center py-12 text-bambu-gray">{t('common.loading')}</div>
+      ) : cloudPreview && printers?.length === 0 ? (
+        <Card><CardContent className="text-center py-12">
+          <a className="text-bambu-green" href="/profiles">登录中国区拓竹云账号，自动同步打印机</a>
+        </CardContent></Card>
       ) : printers?.length === 0 ? (
         <Card>
           <CardContent className="text-center py-12">

@@ -542,3 +542,47 @@ class TestStartMarkerHelper:
         content = "G28\nG1 X0\n"
         result = _inject_start_at_marker(content, "INJECTED")
         assert result == "INJECTED\nG28\nG1 X0\n"
+
+
+def test_y40_injection_position_and_incompatible_files():
+    from backend.app.services.gcode_snippets import Y40_MARKER
+    sample = """; printer_model = Bambu Lab A1
+; nozzle_diameter = 0.4
+; EXECUTABLE_BLOCK_START
+M140 S0
+M104 S0
+G90
+G1 X-48 Y180 F3600
+M1002 set_gcode_claim_speed_level : 0
+;=====printer finish  sound=========
+M17
+M400
+M18 X Y Z
+M73 P100 R0
+; EXECUTABLE_BLOCK_END
+"""
+    code = Y40_MARKER + "\n;start change plate\nM400\n;end change plate"
+    for old, new in [
+        ("Lab A1", "Lab P1S"), ("0.4", "0.6"), ("printer finish", "unknown"),
+        ("M18 X Y Z", ""), ("G90", "G91"), ("M140 S0", ""),
+        ("M104 S0", ";start change plate\nM104 S0"), ("Y180", "Y0"),
+        ("M1002", "M18\nM1002"),
+    ]:
+        src = _make_test_3mf(sample.replace(old, new))
+        try:
+            assert inject_gcode_into_3mf(src, 1, None, code) is None
+        finally:
+            src.unlink()
+    src = _make_test_3mf(sample)
+    out = inject_gcode_into_3mf(src, 1, None, code)
+    try:
+        assert out
+        with zipfile.ZipFile(out) as archive:
+            body = archive.read("Metadata/plate_1.gcode").decode()
+            assert body.index("Y180") < body.index(Y40_MARKER) < body.index("printer finish")
+        assert inject_gcode_into_3mf(out, 1, None, code) is None
+        assert inject_gcode_into_3mf(src, 1, None, code[:-10]) is None
+    finally:
+        src.unlink()
+        if out:
+            out.unlink()

@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_serializer, field_validator, model_validator
+from pydantic import BaseModel, Field, computed_field, field_serializer, field_validator, model_validator
 
 from backend.app.schemas.not_null import IgnoresNullForRequiredColumns
 from backend.app.schemas.printer_location import normalize_location_name
@@ -218,6 +218,14 @@ class PrinterUpdate(IgnoresNullForRequiredColumns):
 
 
 class PrinterResponse(PrinterBase):
+    @computed_field
+    @property
+    def control_capabilities(self) -> list[str] | None:
+        """None preserves the native card. An empty list is a read-only device."""
+        from backend.app.services.printer_controls import capabilities
+
+        return capabilities(self.ip_address, self.serial_number)
+
     wled_config: WLEDStoredConfig | None = None
     id: int
     is_active: bool

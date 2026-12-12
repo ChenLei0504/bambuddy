@@ -29,6 +29,7 @@ export function ScheduleOptionsPanel({
   showStagger = false,
   printerCount = 0,
   hasGcodeSnippets = false,
+  cloudPlate = false,
   needsReview = false,
 }: ScheduleOptionsProps) {
   const { t } = useTranslation();
@@ -318,6 +319,12 @@ export function ScheduleOptionsPanel({
             {t('printModal.gcodeInjection', 'Inject auto-print G-code')}
           </label>
         </div>
+      )}
+
+      {cloudPlate && hasGcodeSnippets && options.gcodeInjection && (
+        <p className="text-xs text-bambu-gray">
+          {t('printModal.cloudPlateHelp', 'Requires plate capacity and global plate confirmation. End G-code runs only if another automatic job is queued for this printer at dispatch. Do not use with self-clearing files.')}
+        </p>
       )}
 
       {/* Stagger start */}

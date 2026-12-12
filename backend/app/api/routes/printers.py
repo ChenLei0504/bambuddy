@@ -7,12 +7,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.background import BackgroundTask
 
+from backend.app.api.printer_control import control
+from backend.app.services.printer_controls import is_cloud
 from backend.app.core import database
 from backend.app.core.auth import (
     RequestPrinterScope,
@@ -90,6 +92,7 @@ from backend.app.services.print_storage import ftp_probe_paths, print_file_reach
 from backend.app.services.printer_diagnostic import run_connection_diagnostic
 from backend.app.services.printer_file_cache import printer_file_cache
 from backend.app.services.printer_manager import (
+    active_cover_url,
     ams_units_to_dicts,
     display_temperatures,
     drying_screen_only,
@@ -186,6 +189,7 @@ def _serialize_printer(printer: Printer, *, include_secret: bool):
 
 @router.get("/")
 async def list_printers(
+    request: Request,
     user: User | None = RequirePermissionIfAuthEnabled(Permission.PRINTERS_READ),
     printer_scope: PrinterScope = RequestPrinterScope,
     db: AsyncSession = Depends(get_db, scope="function"),
@@ -197,6 +201,8 @@ async def list_printers(
     API keys never receive it.
     """
     query = select(Printer).order_by(Printer.name)
+    if preview := getattr(request.app.state, "cloud_preview", None):
+        query = query.where(Printer.id.in_(preview.ids))
     if (clause := printer_scope.where_strict(Printer.id)) is not None:
         query = query.where(clause)
     result = await db.execute(query)
@@ -448,6 +454,18 @@ async def update_printer(
         raise HTTPException(404, "Printer not found")
 
     update_data = printer_data.model_dump(exclude_unset=True)
+
+    # Cloud inventory owns the transport. Legacy forms also post the
+    # unchanged host and active flag when saving unrelated queue settings.
+    from backend.app.services.open_bamboo.lifecycle import HOST
+
+    if printer.ip_address == HOST:
+        if update_data.get("ip_address", HOST) != HOST or update_data.get("access_code"):
+            raise HTTPException(409, "Cloud printers use account-managed connection settings")
+        update_data.pop("ip_address", None)
+        update_data.pop("access_code", None)
+        if update_data.get("is_active") == printer.is_active:
+            update_data.pop("is_active", None)
 
     # Groups can be given a location (#1727), so moving a printer between
     # locations changes who can reach it. That is an access change and only an
@@ -793,9 +811,7 @@ async def _printer_status(db: AsyncSession, printer: Printer) -> PrinterStatus:
         )
 
     # Determine cover URL if there's an active print (including paused)
-    cover_url = None
-    if state.state in ("RUNNING", "PAUSE") and state.gcode_file:
-        cover_url = f"/api/v1/printers/{printer_id}/cover"
+    cover_url = active_cover_url(printer_id, state)
 
     hms_errors = hms_error_responses(state.hms_errors)
 
@@ -1147,7 +1163,8 @@ async def refresh_printer_status(
     if not printer:
         raise HTTPException(404, "Printer not found")
 
-    success = printer_manager.request_status_update(printer_id)
+    client = printer_manager.get_client(printer_id)
+    success = await control(client, printer_id, "refresh")
     if not success:
         raise HTTPException(400, "Printer not connected")
 
@@ -1498,6 +1515,10 @@ async def _produce_cover_image(
             temp_path = archive_path
             downloaded = True
             using_cached = True
+
+    if not downloaded and getattr(printer, "ip_address", None) == "cloud.invalid":
+        # The archive may still be binding. Do not cache the miss or attempt LAN FTP.
+        raise HTTPException(404, "Cloud archive cover not available yet")
 
     if not downloaded:
         # The cover lives inside the 3MF, so it is only reachable if the 3MF is.
@@ -2676,7 +2697,7 @@ async def set_ams_backup(
     if not client or not client.state.connected:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_ams_filament_backup(enabled)
+    success = await control(client, printer_id, "backup", on=enabled)
     if not success:
         raise HTTPException(500, "Failed to send command to printer")
 
@@ -3380,7 +3401,11 @@ async def configure_ams_slot(
     # RFID-tagged slots to preserve the slicer eye icon, but printers cache
     # stale tag_uid/tray_uuid after a BL spool is removed, causing the check
     # to false-positive on non-RFID slots and silently drop the command.
-    success = client.ams_set_filament_setting(
+    from backend.app.services.open_bamboo.client import CloudPrinterClient
+
+    if isinstance(client, CloudPrinterClient) and (cali_idx >= 0 or clear_stored_k_profile):
+        raise HTTPException(409, "云端暂不支持修改 K 值配置，请保留默认配置。")
+    material = dict(
         ams_id=ams_id,
         tray_id=tray_id,
         tray_info_idx=effective_tray_info_idx,
@@ -3392,22 +3417,25 @@ async def configure_ams_slot(
         setting_id=effective_setting_id,
     )
 
+    cloud_material = is_cloud(client)
+    success = await control(client, printer_id, "material", **material)
     if not success:
         raise HTTPException(status_code=500, detail="Failed to send filament configuration command")
 
     # Method 1: Select existing calibration profile by cali_idx
     # Do NOT include setting_id — BambuStudio never sends it in extrusion_cali_sel,
     # and including it causes the firmware to mislink the profile on X1C/P1S.
-    client.extrusion_cali_sel(
-        ams_id=ams_id,
-        tray_id=tray_id,
-        cali_idx=cali_idx,
-        filament_id=filament_id_for_kprofile,
-        nozzle_diameter=nozzle_diameter,
-    )
-    # A deliberate Default pick must not be "restored" to the spool's stored
-    # profile by the lost-selection check (#3219).
-    kprofile_drift.note_slot_configured(printer_id, ams_id, tray_id, cali_idx)
+    if not cloud_material:
+        client.extrusion_cali_sel(
+            ams_id=ams_id,
+            tray_id=tray_id,
+            cali_idx=cali_idx,
+            filament_id=filament_id_for_kprofile,
+            nozzle_diameter=nozzle_diameter,
+        )
+        # A deliberate Default pick must not be "restored" to the spool's stored
+        # profile by the lost-selection check (#3219).
+        kprofile_drift.note_slot_configured(printer_id, ams_id, tray_id, cali_idx)
 
     # Method 2: Only send extrusion_cali_set when NO existing profile was selected
     # (cali_idx == -1). When cali_idx >= 0, extrusion_cali_sel already selected the
@@ -3415,8 +3443,8 @@ async def configure_ams_slot(
     # the existing profile's metadata (extruder_id, nozzle_id, name, setting_id),
     # corrupting it — e.g., overwriting a High Flow extruder 1 profile with
     # hardcoded extruder_id=0 and nozzle_id=HS00.
-    k_value_unsent = False
-    if k_value > 0 and cali_idx < 0:
+    k_value_unsent = cloud_material and k_value > 0
+    if not cloud_material and k_value > 0 and cali_idx < 0:
         # extrusion_cali_set's flat tray index; an AMS-HT counts from 128.
         if ams_id <= 3:
             cali_tray_id = legacy_tray_index(ams_id, tray_id)
@@ -3663,7 +3691,14 @@ async def configure_ams_slot(
 
     # Request fresh status push from printer so frontend gets updated data via WebSocket
     logger.info("[configure_ams_slot] Requesting status update from printer")
-    update_result = client.request_status_update()
+    if cloud_material:
+        # A missing refresh must not cause a second material write.
+        try:
+            update_result = await control(client, printer_id, "refresh")
+        except HTTPException:
+            update_result = False
+    else:
+        update_result = client.request_status_update()
     logger.info("[configure_ams_slot] Status update request result: %s", update_result)
 
     return {
@@ -3934,9 +3969,7 @@ async def stop_print(
 
     # Sends the stop and marks the printer as stopped by the user, so the
     # resulting "failed"/"aborted" status ends the print as cancelled.
-    from backend.app.services.print_control import stop_print_by_user
-
-    if not stop_print_by_user(printer_id):
+    if not await control(client, printer_id, "stop"):
         raise HTTPException(500, "Failed to stop print")
 
     return {"success": True, "message": "Print stop command sent"}
@@ -4042,7 +4075,7 @@ async def pause_print(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.pause_print()
+    success = await control(client, printer_id, "pause")
     if not success:
         raise HTTPException(500, "Failed to pause print")
 
@@ -4065,7 +4098,7 @@ async def resume_print(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.resume_print()
+    success = await control(client, printer_id, "resume")
     if not success:
         raise HTTPException(500, "Failed to resume print")
 
@@ -4089,7 +4122,7 @@ async def set_print_speed(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_print_speed(mode)
+    success = await control(client, printer_id, "speed", value=mode)
     if not success:
         raise HTTPException(500, "Failed to set print speed")
 
@@ -4115,7 +4148,7 @@ async def set_nozzle_temperature(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_nozzle_temperature(target, nozzle)
+    success = await control(client, printer_id, "nozzle", value=target, nozzle=nozzle)
     if not success:
         raise HTTPException(500, "Failed to set nozzle temperature")
 
@@ -4139,7 +4172,7 @@ async def set_bed_temperature(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_bed_temperature(target)
+    success = await control(client, printer_id, "bed", value=target)
     if not success:
         raise HTTPException(500, "Failed to set bed temperature")
 
@@ -4269,7 +4302,7 @@ async def set_fan_speed(
         )
 
     pwm_speed = round(speed * 255 / 100)
-    success = client.set_fan_speed(fan_id, pwm_speed)
+    success = await control(client, printer_id, "fan", fan=fan_id, value=pwm_speed)
     if not success:
         raise HTTPException(500, "Failed to set fan speed")
 
@@ -4356,7 +4389,7 @@ async def set_chamber_light(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_chamber_light(on)
+    success = await control(client, printer_id, "light", on=on)
     if not success:
         raise HTTPException(500, "Failed to control chamber light")
     # The light is the user's now; the camera must not switch it off (#1655).
@@ -4445,9 +4478,8 @@ async def bed_jog(
     # Bare relative move, never M211 (#2579). Not because a bare move is safe —
     # the firmware ignores soft endstops on MQTT G-code either way — but because
     # M211 S0 disabled them globally, taking the touchscreen's limits with it.
-    lines = ["G91", f"G1 Z{distance:.2f} F600", "G90"]
 
-    if not client.send_gcode("\n".join(lines)):
+    if not await control(client, printer_id, "jog", axis="Z", value=distance):
         raise HTTPException(500, "Failed to send bed-jog command")
 
     return {"success": True, "message": f"Bed jog {distance:+.1f} mm sent"}
@@ -4474,16 +4506,10 @@ async def xy_jog(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    axes = []
-    if x:
-        axes.append(f"X{x:.2f}")
-    if y:
-        axes.append(f"Y{y:.2f}")
-
     # Bare relative move, never M211 (#2579) — see the bed-jog docstring. The
     # firmware does not enforce soft endstops on MQTT G-code, so this move is
     # unguarded; M211 S0 only widened that to the touchscreen as well.
-    if not client.send_gcode("\n".join(["G91", f"G1 {' '.join(axes)} F6000", "G90"])):
+    if not await control(client, printer_id, "jog", x=x, y=y):
         raise HTTPException(500, "Failed to send XY jog command")
 
     return {"success": True, "message": f"XY jog X{x:+.1f} Y{y:+.1f} mm sent"}
@@ -4516,7 +4542,7 @@ async def extruder_jog(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    if not client.send_gcode("\n".join(["M83", f"G1 E{distance:.2f} F300", "M82"])):
+    if not await control(client, printer_id, "extrude", value=distance):
         raise HTTPException(500, "Failed to send extruder jog command")
 
     return {"success": True, "message": f"Extruder jog {distance:+.1f} mm sent"}
@@ -4560,7 +4586,7 @@ async def home_axes(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    if not client.send_gcode("G28"):
+    if not await control(client, printer_id, "home"):
         raise HTTPException(500, "Failed to send home command")
 
     return {"success": True, "message": "Full auto-home sequence sent"}
@@ -4813,7 +4839,9 @@ async def refresh_ams_slot(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success, message = await client.ams_refresh_tray(ams_id, slot_id)
+    success, message = await control(client, printer_id, "rfid", ams_id=ams_id, tray_id=slot_id)
+    if is_cloud(client):
+        return {"success": success, "message": message}
     if not success:
         raise HTTPException(400, message)
 
@@ -5242,7 +5270,7 @@ async def ams_load(
         )
         raise HTTPException(409, f"{rack_name} slot {rack_slot[1] + 1} has no filament. {hint}")
 
-    success = client.ams_load_filament(tray_id, extruder_id=extruder_id)
+    success = await control(client, printer_id, "load", tray_id=tray_id, extruder_id=extruder_id)
     if not success:
         raise HTTPException(500, "Failed to send load command")
 
@@ -5290,7 +5318,7 @@ async def ams_unload(
         raise HTTPException(400, "Printer not connected")
     _refuse_foreign_rack_tray(tray_id, _client_tray_layout(client))
 
-    success = client.ams_unload_filament(tray_id)
+    success = await control(client, printer_id, "unload", tray_id=tray_id)
     if not success:
         # A named slot that no hotend is fed from is a no-op, not a fault: the
         # menu is per-slot and the operator may well have clicked one that is

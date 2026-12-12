@@ -208,6 +208,17 @@ describe('QueuePage', () => {
   });
 
   describe('queue items display', () => {
+    it.each([
+      ['cloud_wait', 'Waiting for the printer to start this job.'],
+      ['cloud_review', 'Delivery unconfirmed. Check Handy before retrying.'],
+    ])('keeps a %s reservation out of active printing', async (reason, message) => {
+      const reserved = { ...mockQueueItems[1], waiting_reason: reason };
+      server.use(...serveQueue([reserved]));
+      render(<QueuePage />);
+      expect(await screen.findByText(message)).toBeInTheDocument();
+      expect(screen.queryByText('Currently Printing')).not.toBeInTheDocument();
+    });
+
     it('shows pending queue items', async () => {
       render(<QueuePage />);
 

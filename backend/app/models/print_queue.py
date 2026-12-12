@@ -78,6 +78,8 @@ class PrintQueueItem(Base):
     been_jumped: Mapped[bool] = mapped_column(Boolean, default=False)  # Starvation guard for SJF
 
     # Auto-print G-code injection (#422)
+    # Actual cloud dispatch decision, never copied into a new queue item.
+    cloud_plate_action: Mapped[str | None] = mapped_column(String(12), nullable=True)
     gcode_injection: Mapped[bool] = mapped_column(Boolean, default=False)
 
     # How many times the start-watchdog has reverted this item from 'printing'

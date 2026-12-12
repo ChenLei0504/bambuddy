@@ -740,6 +740,7 @@ export default {
       dispatchPriorityHelp: '当指定机型任务的打印机顺序选为按打印机优先级时使用。数字最小的先被选中，留空的排在最后。',
       requirePlateClearLabel: "需要热床清空确认",
       requirePlateClearDefault: "使用设置（{{value}}）",
+      cloudPlateHelp: '云端换板请在设置 → 工作流 → 队列与调度中开启热床清空确认，此处选择“使用设置”。单独选择“开启”会每盘都要求确认。请按机型配置换板结束 G-code。',
       requirePlateClearHelp: "对于能自行清空热床的打印机（例如装有自动换板器的打印机）请关闭。该设置位于“设置 > 工作流 > 队列与调度”中。",
       plateCapacityLabel: '换板器容量',
       plateCapacityPlaceholder: '关闭',
@@ -1448,7 +1449,8 @@ export default {
         completed: '已完成',
         failed: '失败',
         cancelled: '已取消',
-        stopped: '已停止',
+        stopRequested: '停止请求已发送，等待打印机回报。',
+      stopped: '已停止',
         skipped: '已跳过',
         printing: '打印中',
         aborted: '已中止',
@@ -1670,6 +1672,8 @@ export default {
 
   // Queue page
   queue: {
+    cloudWait: '正在等待打印机启动本盘，系统不会重复发送。',
+    cloudReview: '尚未确认本盘是否送达，请在 Handy 核对。系统不会自动重发。',
     waiting: {
       filament: '等待耗材：{{what}}',
       noMatch: '没有匹配的材料/颜色。正在等待{{what}}',
@@ -3729,6 +3733,13 @@ export default {
     },
     filterTemplates: '筛选模板…',
     gcodeConfigured: '已配置',
+    modelCode: '型号默认代码',
+    deviceInjectionHelp: '展开型号，按打印机名称和序列号尾号设置。独立配置不使用型号代码，切回继承将清除独立配置。禁用注入后，请取消该机任务的注入选项，否则任务会被拦截。',
+    deviceChanged: '型号已变更，请重新选择',
+    deviceInherit: '继承型号配置',
+    deviceCustom: '独立配置',
+    deviceDisabled: '禁用注入',
+    deviceEndRequired: '云端换板需填写本机结束 G-code。',
     noSearchResults: '未找到匹配的设置。',
     noTemplatesMatch: '没有模板符合筛选条件。',
     searchPlaceholder: '搜索设置…',
@@ -6690,6 +6701,7 @@ export default {
     staggerTotal: '共 {{minutes}} 分钟',
     staggerToPrinters: '分批发送到 {{count}} 台打印机',
     gcodeInjection: '注入自动打印G-code',
+    cloudPlateHelp: '云端换板需设置换板器容量并开启全局热床清空确认。发送时同机有下一盘自动任务才注入结束代码，末盘保留。请勿与文件自带的清板动作叠加。',
     insufficientBudget: '预算不足',
     unlimitedNoBudget: '无限制 – 未设置预算上限。',
     noPrintableCostCenters: '没有可用于打印的有效成本中心。请联系管理员授予你打印权限。',

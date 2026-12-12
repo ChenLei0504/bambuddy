@@ -3582,6 +3582,16 @@ async def stop_queue_item(
     if item.status != "printing":
         raise HTTPException(400, f"Can only stop items that are printing, current status: '{item.status}'")
 
+    from backend.app.services.open_bamboo import lifecycle
+
+    if item.waiting_reason in lifecycle.RESERVED:
+        from backend.app.api.printer_control import stop_cloud_print
+
+        client = printer_manager.get_client(item.printer_id)
+        await stop_cloud_print(client, item.printer_id, item=item)
+        # Only the existing scheduler may reconcile the terminal state.
+        return {"message": "Stop requested", "pending": True}
+
     # Capture values we need for background task
     printer_id = item.printer_id
     auto_off_after = item.auto_off_after

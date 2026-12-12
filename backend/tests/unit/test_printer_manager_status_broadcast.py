@@ -316,3 +316,17 @@ class TestEndToEndUnderRunningLoop:
         printer_id_arg, payload_arg = send_status.await_args.args
         assert printer_id_arg == 7
         assert payload_arg["awaiting_plate_clear"] is False
+
+
+@pytest.mark.parametrize("state", ["RUNNING", "PAUSE", "FINISH", "IDLE"])
+def test_active_cloud_cover_without_gcode_file(state):
+    from backend.app.services.printer_manager import active_cover_url
+
+    report = SimpleNamespace(state=state, gcode_file=None, subtask_name="bb-" + "1a" * 16)
+    expected = "/api/v1/printers/4/cover" if state in ("RUNNING", "PAUSE") else None
+    assert active_cover_url(4, report) == expected
+    assert active_cover_url(None, report) is None
+    report.subtask_name = "unrelated"
+    assert active_cover_url(4, report) is None
+    report.gcode_file = "plate_11.gcode"
+    assert active_cover_url(4, report) == expected

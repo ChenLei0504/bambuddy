@@ -103,7 +103,7 @@ export function LoginForm({ onSuccess, t }: { onSuccess: () => void; t: TFunctio
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [token, setToken] = useState('');
-  const [region, setRegion] = useState('global');
+  const [region, setRegion] = useState(import.meta.env.VITE_CLOUD_PREVIEW === '1' ? 'china' : 'global');
   const [verificationType, setVerificationType] = useState<'email' | 'totp' | null>(null);
   const [tfaKey, setTfaKey] = useState<string | null>(null);
   // Bambu is challenging this network with a CAPTCHA (#2790). A toast is the
@@ -212,13 +212,13 @@ export function LoginForm({ onSuccess, t }: { onSuccess: () => void; t: TFunctio
           {step === 'email' && (
             <>
               <div>
-                <label className="block text-sm text-bambu-gray mb-1">{t('profiles.login.email')}</label>
+                <label className="block text-sm text-bambu-gray mb-1">{region === 'china' ? '手机号或邮箱 / Phone or email' : t('profiles.login.email')}</label>
                 <input
-                  type="email"
+                  type={region === 'china' ? 'text' : 'email'}
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white placeholder-bambu-gray-dark focus:border-bambu-green focus:outline-none"
-                  placeholder="your@email.com"
+                  placeholder={region === 'china' ? '手机号或邮箱 / Phone or email' : 'your@email.com'}
                   required
                 />
               </div>

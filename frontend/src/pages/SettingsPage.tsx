@@ -6396,10 +6396,11 @@ export function SettingsPage() {
             </CardHeader>
             <CardContent className="space-y-3">
               <p className="text-xs text-bambu-gray">
-                {t('settings.gcodeInjectionDescription', 'Configure custom G-code to inject at the start and/or end of prints for auto-print systems like Farmloop, SwapMod, AutoClear, and Printflow 3D. Snippets are configured per printer model and applied when "Inject G-code" is enabled on a queue item.')}
+                {t('settings.deviceInjectionHelp', 'Set model defaults and optional printer overrides. Switching back to inherit removes the override. Disabled printers reject jobs requesting injection.')}
               </p>
               {(() => {
-                const gcodeSnippets: Record<string, { start_gcode: string; end_gcode: string }> = (() => {
+                type Snippet = { start_gcode: string; end_gcode: string; mode?: 'custom' | 'disabled'; model?: string };
+                const gcodeSnippets: Record<string, Snippet> = (() => {
                   try {
                     return localSettings.gcode_snippets ? JSON.parse(localSettings.gcode_snippets) : {};
                   } catch {
@@ -6408,16 +6409,10 @@ export function SettingsPage() {
                 })();
                 const printerModels = [...new Set((printers || []).filter((p) => p.model).map((p) => p.model as string))].sort();
 
-                const updateSnippet = (model: string, field: 'start_gcode' | 'end_gcode', value: string) => {
+                const updateSnippet = (key: string, entry?: Snippet) => {
                   const updated = { ...gcodeSnippets };
-                  if (!updated[model]) {
-                    updated[model] = { start_gcode: '', end_gcode: '' };
-                  }
-                  updated[model][field] = value;
-                  // Remove model entry if both fields are empty
-                  if (!updated[model].start_gcode && !updated[model].end_gcode) {
-                    delete updated[model];
-                  }
+                  if (entry && (entry.mode || entry.start_gcode || entry.end_gcode)) updated[key] = entry;
+                  else delete updated[key];
                   const newValue = Object.keys(updated).length > 0 ? JSON.stringify(updated) : '';
                   // Update local state for immediate UI feedback, save on blur
                   setLocalSettings(prev => prev ? { ...prev, gcode_snippets: newValue } : null);
@@ -6439,25 +6434,7 @@ export function SettingsPage() {
                   );
                 }
 
-                return printerModels.map((model) => {
-                  const snippet = gcodeSnippets[model] || { start_gcode: '', end_gcode: '' };
-                  const hasContent = !!(snippet.start_gcode || snippet.end_gcode);
-                  return (
-                    <Collapsible
-                      key={model}
-                      defaultOpen={hasContent}
-                      className="border border-bambu-dark-tertiary rounded-lg px-3 py-2"
-                      summary={
-                        <div className="flex items-center gap-2">
-                          <h4 className="text-sm font-medium text-white">{model}</h4>
-                          {hasContent && (
-                            <span className="text-xs px-1.5 py-0.5 rounded bg-bambu-green/20 text-bambu-green">
-                              {t('settings.gcodeConfigured', 'Configured')}
-                            </span>
-                          )}
-                        </div>
-                      }
-                    >
+                const fields = (key: string, snippet: Snippet) => (
                       <div className="space-y-2">
                         <div>
                           <label className="block text-xs text-bambu-gray mb-1">
@@ -6465,7 +6442,7 @@ export function SettingsPage() {
                           </label>
                           <textarea
                             value={snippet.start_gcode}
-                            onChange={(e) => updateSnippet(model, 'start_gcode', e.target.value)}
+                            onChange={(e) => updateSnippet(key, { ...snippet, start_gcode: e.target.value })}
                             onBlur={saveGcodeSnippets}
                             placeholder={t('settings.gcodeStartPlaceholder', 'G-code prepended before the print starts...')}
                             rows={3}
@@ -6478,13 +6455,74 @@ export function SettingsPage() {
                           </label>
                           <textarea
                             value={snippet.end_gcode}
-                            onChange={(e) => updateSnippet(model, 'end_gcode', e.target.value)}
+                            onChange={(e) => updateSnippet(key, { ...snippet, end_gcode: e.target.value })}
                             onBlur={saveGcodeSnippets}
                             placeholder={t('settings.gcodeEndPlaceholder', 'G-code appended after the print ends...')}
                             rows={3}
                             className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white text-xs font-mono focus:outline-none focus:border-bambu-green resize-y"
                           />
                         </div>
+                      </div>
+                );
+
+                return printerModels.map((model) => {
+                  const snippet = gcodeSnippets[model] || { start_gcode: '', end_gcode: '' };
+                  const devices = (printers ?? []).filter(p => p.model === model && p.serial_number?.trim());
+                  const hasContent = !!(snippet.start_gcode || snippet.end_gcode);
+                  const hasOverrides = devices.some(p => gcodeSnippets['@device:' + p.serial_number.trim()]);
+                  return (
+                    <Collapsible
+                      key={model}
+                      defaultOpen={hasContent || hasOverrides}
+                      className="border border-bambu-dark-tertiary rounded-lg px-3 py-2"
+                      summary={
+                        <div className="flex items-center gap-2">
+                          <h4 className="text-sm font-medium text-white">{model}</h4>
+                          {hasContent && (
+                            <span className="text-xs px-1.5 py-0.5 rounded bg-bambu-green/20 text-bambu-green">
+                              {t('settings.gcodeConfigured', 'Configured')}
+                            </span>
+                          )}
+                        </div>
+                      }
+                    >
+                      <div className="space-y-3">
+                        <div className="text-xs text-bambu-gray">{t('settings.modelCode', 'Model defaults')}</div>
+                        {fields(model, snippet)}
+                        {devices.map(p => {
+                          const key = '@device:' + p.serial_number.trim();
+                          const entry = gcodeSnippets[key];
+                          const mismatch = entry && entry.model !== model;
+                          return (
+                            <div key={key} className="border-t border-bambu-dark-tertiary pt-3 space-y-2">
+                              <div className="flex items-center justify-between gap-2 flex-wrap">
+                                <span className="text-sm font-medium">{p.name} · {p.serial_number.slice(-4)}</span>
+                                <select
+                                  aria-label={p.name + ' · ' + p.serial_number.slice(-4)}
+                                  className="text-sm bg-bambu-dark border border-bambu-dark-tertiary rounded-lg px-2 py-1"
+                                  value={mismatch ? 'changed' : entry?.mode ?? 'inherit'}
+                                  onChange={e => {
+                                    const mode = e.target.value as 'inherit' | 'custom' | 'disabled';
+                                    const base = mismatch || !entry ? { start_gcode: '', end_gcode: '' } : entry;
+                                    updateSnippet(key, mode === 'inherit' ? undefined : { ...base, model, mode });
+                                    saveGcodeSnippets();
+                                  }}
+                                >
+                                  {mismatch && <option disabled value="changed">{t('settings.deviceChanged', 'Model changed — choose again')}</option>}
+                                  <option value="inherit">{t('settings.deviceInherit', 'Inherit model')}</option>
+                                  <option value="custom">{t('settings.deviceCustom', 'Custom G-code')}</option>
+                                  <option value="disabled">{t('settings.deviceDisabled', 'Disable injection')}</option>
+                                </select>
+                              </div>
+                              {!mismatch && entry?.mode === 'custom' && <>
+                                {fields(key, entry)}
+                                {p.control_capabilities != null && !entry.end_gcode.trim() && (
+                                  <p className="text-xs text-amber-400">{t('settings.deviceEndRequired', 'Cloud plate changes require end G-code.')}</p>
+                                )}
+                              </>}
+                            </div>
+                          );
+                        })}
                       </div>
                     </Collapsible>
                   );

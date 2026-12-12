@@ -117,21 +117,7 @@ async def consume_auto_cleared_plate(printer_id: int, *, job_clears_plate: bool 
             setting = setting_is_true(await get_setting(db, "require_plate_clear"))
             if not job_clears_plate and plate_clear.applies(printer_id, setting):
                 return None
-            # One atomic statement: two prints ending together cannot both read
-            # the same count, and it never goes below zero.
-            row = (
-                await db.execute(
-                    update(Printer)
-                    .where(
-                        Printer.id == printer_id,
-                        Printer.plate_capacity.is_not(None),
-                        Printer.plates_remaining > 0,
-                    )
-                    .values(plates_remaining=Printer.plates_remaining - 1)
-                    .returning(Printer.name, Printer.plate_capacity, Printer.plates_remaining)
-                    .execution_options(synchronize_session=False)
-                )
-            ).first()
+            row = await decrement(db, printer_id)
             await db.commit()
             return row
 
@@ -145,20 +131,42 @@ async def consume_auto_cleared_plate(printer_id: int, *, job_clears_plate: bool 
             clear_count_pending(printer_id)
         if row is None:
             return
-        name, capacity, remaining = row
-
-        try:
-            await ws_manager.send_printer_plates_changed(printer_id, remaining, capacity)
-        except Exception:
-            logger.exception("plate changer count broadcast failed for printer %s", printer_id)
-
-        if remaining == 0:
-            logger.info("Printer %s (%s) used its last plate (capacity %s)", printer_id, name, capacity)
-            try:
-                async with async_session() as db:
-                    await notification_service.on_plate_changer_empty(printer_id, name, capacity, db)
-            except Exception:
-                logger.exception("plate changer empty notification failed for printer %s", printer_id)
+        await broadcast_count(printer_id, row)
     except Exception:
         logger.exception("plate changer count failed for printer %s", printer_id)
         clear_count_pending(printer_id)
+
+
+async def decrement(db, printer_id: int):
+    # One atomic statement: two prints ending together cannot both read
+    # the same count, and it never goes below zero.
+    return (
+        await db.execute(
+            update(Printer)
+            .where(
+                Printer.id == printer_id,
+                Printer.plate_capacity.is_not(None),
+                Printer.plates_remaining > 0,
+            )
+            .values(plates_remaining=Printer.plates_remaining - 1)
+            .returning(Printer.name, Printer.plate_capacity, Printer.plates_remaining)
+            .execution_options(synchronize_session=False)
+        )
+    ).first()
+
+
+async def broadcast_count(printer_id: int, row):
+    name, capacity, remaining = row
+
+    try:
+        await ws_manager.send_printer_plates_changed(printer_id, remaining, capacity)
+    except Exception:
+        logger.exception("plate changer count broadcast failed for printer %s", printer_id)
+
+    if remaining == 0:
+        logger.info("Printer %s (%s) used its last plate (capacity %s)", printer_id, name, capacity)
+        try:
+            async with async_session() as db:
+                await notification_service.on_plate_changer_empty(printer_id, name, capacity, db)
+        except Exception:
+            logger.exception("plate changer empty notification failed for printer %s", printer_id)

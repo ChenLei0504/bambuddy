@@ -8,7 +8,7 @@ import re
 import secrets
 import shutil
 import time
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path, PurePosixPath
@@ -109,7 +109,6 @@ from backend.app.core.database import async_session, engine, init_db
 from backend.app.core.static_assets import AssetStaticFiles
 from backend.app.core.tasks import spawn_background_task
 from backend.app.core.websocket import ws_manager
-from backend.app.mcp_server import install_mcp_endpoint
 from backend.app.services import (
     kprofile_drift,
     pause_eta,
@@ -9948,6 +9947,12 @@ async def _completion_belongs_to_queue_item(db, item, data: dict) -> bool:
     the printer's queue -- a worse failure than the one being prevented.
     """
     observed = (data.get("subtask_name") or "").strip()
+    from backend.app.services.open_bamboo import lifecycle
+
+    if getattr(item, "waiting_reason", None) in lifecycle.RESERVED:
+        # Unmatched or nameless frames must not consume a cloud reservation.
+        # The scheduler can also reconcile the terminal via the original job ID.
+        return lifecycle.matches_active(item, observed)
     if not observed or item.archive_id is None:
         return True
 
@@ -10299,7 +10304,23 @@ async def _close_out_print(printer_id: int, data: dict):
     _final_status = data.get("status", "completed")
     # A successful job whose file clears its own plate leaves nothing to confirm (#3576);
     # a failure or cancel still raises the gate, and a printer set to always require it (#2860) still waits.
-    _job_clears_plate = _final_status == "completed" and await _finishing_job_clears_plate(printer_id, data)
+    _cloud_clear = None
+    if _final_status == "completed" and (data.get("subtask_name") or "").startswith("bb-"):
+        from backend.app.services.open_bamboo.plates import on_finish
+
+        try:
+            async with async_session() as db:
+                _cloud_clear = await on_finish(db, printer_id, data["subtask_name"].strip())
+        except Exception:
+            logger.exception("Cloud plate accounting failed for %s", printer_id)
+            from backend.app.services.plate_changer import mark_count_unknown
+
+            mark_count_unknown(printer_id)
+            _cloud_clear = False
+    _job_clears_plate = (
+        _cloud_clear if _cloud_clear is not None
+        else _final_status == "completed" and await _finishing_job_clears_plate(printer_id, data)
+    )
     if _final_status in ("completed", "failed", "aborted", "cancelled"):
         if _job_clears_plate and await _job_skips_plate_confirmation(printer_id):
             # (#3576) Dispatch clears the gate at start, so a gate that is up at a positively
@@ -10327,7 +10348,7 @@ async def _close_out_print(printer_id: int, data: dict):
         except Exception:
             logger.exception("internal-job check failed for printer %s; counting the plate", printer_id)
             _internal = False
-        if _internal:
+        if _internal or _cloud_clear is not None:
             clear_count_pending(printer_id)
         else:
             # A job that clears its own plate (#3576) swapped it, so it spent a plate
@@ -13260,6 +13281,12 @@ async def handle_drying_cycle_end(printer_id: int, cycle: DryingCycleEnd) -> Non
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    async with AsyncExitStack() as connections, _application_lifespan(app, connections):
+        yield
+
+
+@asynccontextmanager
+async def _application_lifespan(app: FastAPI, connections: AsyncExitStack):
     # Startup
     # Install Windows-only asyncio Proactor cleanup-RST filter (#1113) before
     # anything else can spawn tasks that might trip it.
@@ -13278,6 +13305,19 @@ async def lifespan(app: FastAPI):
     warn_if_running_on_uvloop()
 
     await init_db()
+
+    if source := os.environ.get("BAMBUDDY_CLOUD_PREVIEW_AUTH"):
+        # Dedicated preview: skip LAN discovery, queue dispatch and device automations.
+        from backend.app.services.open_bamboo.preview import start_cloud
+
+        try:
+            printer_manager.set_event_loop(asyncio.get_running_loop())
+            async with start_cloud(app, printer_manager, source):
+                yield
+        finally:
+            await engine.dispose()
+        return
+
 
     # Browser download tokens expire after five minutes. Remove abandoned
     # prepared ZIPs at startup as well as before each new preparation so a
@@ -13641,6 +13681,17 @@ async def lifespan(app: FastAPI):
     async with async_session() as db:
         await init_printer_connections(db)
 
+    if cloud_source := os.environ.get("BAMBUDDY_CLOUD_AUTH"):
+        from backend.app.services.open_bamboo.preview import start_cloud
+
+        await connections.enter_async_context(
+            start_cloud(
+                app, printer_manager, cloud_source, mixed=True,
+                queue_serial=os.environ.get("BAMBUDDY_CLOUD_QUEUE_SERIAL"),
+                receipt_dir=os.environ.get("BAMBUDDY_CLOUD_RECEIPTS_DIR"),
+            )
+        )
+
     # Auto-connect to Spoolman if enabled
     async with async_session() as db:
         from backend.app.api.routes.settings import get_setting
@@ -13785,6 +13836,7 @@ async def lifespan(app: FastAPI):
 
     # Shutdown
     print_scheduler.stop()
+    await connections.aclose()
     try:
         from backend.app.services.label_print_jobs import label_print_service
 
@@ -13880,6 +13932,12 @@ app = FastAPI(
     version=APP_VERSION,
     lifespan=lifespan,
 )
+
+if os.environ.get("BAMBUDDY_CLOUD_PREVIEW_AUTH"):
+    from backend.app.services.open_bamboo.preview import preview_guard
+
+    app.middleware("http")(preview_guard)
+
 
 # Added first so it sits innermost, next to the routes: a refused header's value
 # (often a stored token) masked in every JSON body. See core.response_redaction.
@@ -14480,7 +14538,10 @@ app.include_router(spoolbuddy.router, prefix=app_settings.api_prefix)
 
 # MCP endpoint (#3818). Answers 404 until the mcp_enabled setting is on. Added
 # here so it comes before the SPA catch-all route at the end of this module.
-install_mcp_endpoint(app)
+if not os.environ.get("BAMBUDDY_CLOUD_PREVIEW_AUTH"):
+    from backend.app.mcp_server import install_mcp_endpoint
+
+    install_mcp_endpoint(app)
 
 
 # Serve static files (React build)

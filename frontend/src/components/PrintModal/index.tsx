@@ -2926,6 +2926,7 @@ export function PrintModal({
               showStagger={!isEditing && assignmentMode === 'printer' && selectedPrinters.length > 1}
               printerCount={selectedPrinters.length}
               hasGcodeSnippets={hasGcodeSnippets(settings)}
+              cloudPlate={printers?.some(p => selectedPrinters.includes(p.id) && p.control_capabilities != null)}
               needsReview={needsReview}
             />
 

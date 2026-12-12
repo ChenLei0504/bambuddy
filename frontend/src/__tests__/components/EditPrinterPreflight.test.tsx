@@ -64,6 +64,30 @@ describe('EditPrinterModal pre-flight', () => {
     );
   });
 
+  it('saves cloud capacity without a LAN probe or reconnect fields', async () => {
+    let probes = 0;
+    let saved: unknown;
+    const cloud = { ...mockPrinter, is_active: true, ip_address: 'cloud.invalid', control_capabilities: [] };
+    server.use(
+      http.get('/api/v1/printers/', () => HttpResponse.json([cloud])),
+      http.post('/api/v1/printers/diagnostic', () => {
+        probes++;
+        return HttpResponse.error();
+      }),
+      http.patch('/api/v1/printers/:id', async ({ request }) => {
+        saved = await request.json();
+        return HttpResponse.json(cloud);
+      }),
+    );
+    await openEditModal();
+    expect(screen.queryByDisplayValue('cloud.invalid')).not.toBeInTheDocument();
+    await userEvent.type(document.querySelector('#edit_plate_capacity')!, '5');
+    await userEvent.click(screen.getByRole('button', { name: /save changes/i }));
+    await waitFor(() => expect(saved).toMatchObject({ plate_capacity: 5 }));
+    expect(probes).toBe(0);
+    for (const field of ['ip_address', 'access_code', 'is_active']) expect(saved).not.toHaveProperty(field);
+  });
+
   it('warns instead of saving when a connection check fails', async () => {
     server.use(
       http.post('/api/v1/printers/diagnostic', () =>

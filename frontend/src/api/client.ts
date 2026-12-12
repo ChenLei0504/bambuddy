@@ -503,6 +503,7 @@ export interface WLEDConnectionInfo {
 }
 
 export interface Printer {
+  control_capabilities?: string[] | null;
   id: number;
   name: string;
   serial_number: string;
@@ -7576,7 +7577,7 @@ export const api = {
   cancelQueueItem: (id: number) =>
     request<{ message: string }>(`/queue/${id}/cancel`, { method: 'POST' }),
   stopQueueItem: (id: number) =>
-    request<{ message: string }>(`/queue/${id}/stop`, { method: 'POST' }),
+    request<{ message: string; pending?: boolean }>(`/queue/${id}/stop`, { method: 'POST' }),
   /** End a job's preheat or heat soak and send it now (#3839). 409 when it is not heating. */
   startQueueItemNow: (id: number) =>
     request<{ message: string }>(`/queue/${id}/start-now`, { method: 'POST' }),

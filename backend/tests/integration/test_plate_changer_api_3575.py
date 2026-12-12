@@ -324,3 +324,19 @@ class TestRefillPermission:
         response = await async_client.post(f"/api/v1/printers/{printer.id}/refill-plates")
 
         assert response.status_code in (401, 403)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_cloud_plate_capacity_preserves_session(async_client, printer_factory, ws, legacy):
+    printer = await printer_factory(ip_address="cloud.invalid", is_active=True)
+    body = {"plate_capacity": 5}
+    if legacy:
+        body.update(ip_address="cloud.invalid", is_active=True, require_plate_clear=None)
+    with patch("backend.app.api.routes.printers.printer_manager") as manager:
+        result = await _patch(async_client, printer.id, body)
+        assert result.status_code == 200, result.text
+        manager.disconnect_printer.assert_not_called()
+        manager.connect_printer.assert_not_called()
+    got = (await async_client.get(f"/api/v1/printers/{printer.id}")).json()
+    assert (got["plate_capacity"], got["plates_remaining"]) == (5, 5)
+    assert got["control_capabilities"] is not None

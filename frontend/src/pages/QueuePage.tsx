@@ -1178,7 +1178,9 @@ function SortableQueueItem({
             // is stale from the previous print — showing 100% then snapping back to 0%
             // once the new print starts. Only trust these fields when state is active.
             const isActive = status.state === 'RUNNING' || status.state === 'PAUSE';
-            const progress = isActive ? (status.progress || 0) : 0;
+            // Preserve reported progress while the queue transaction commits.
+            const finishing = item.waiting_reason === 'cloud_active' && status.state === 'FINISH';
+            const progress = isActive || finishing ? (status.progress ?? 0) : 0;
             const remaining = isActive ? status.remaining_time : null;
             const layerNum = isActive ? status.layer_num : null;
             const totalLayers = isActive ? status.total_layers : null;
@@ -1316,7 +1318,7 @@ function SortableQueueItem({
                 <Copy className="w-4 h-4" />
               </Button>
             )}
-            {isPrinting && (
+            {isPrinting && (item.waiting_reason !== 'cloud_active' || ['RUNNING', 'PAUSE', 'PREPARE'].includes(status?.state ?? '')) && (
               <Button
                 variant="ghost"
                 size="sm"
@@ -2195,12 +2197,12 @@ export function QueuePage() {
 
   const stopMutation = useMutation({
     mutationFn: (id: number) => api.stopQueueItem(id),
-    onSuccess: () => {
+    onSuccess: (result) => {
       queryClient.invalidateQueries({ queryKey: ['queue'] });
       queryClient.invalidateQueries({ queryKey: ['queue-todo'] }); // #3615
-      showToast(t('queue.toast.stopped'));
+      showToast(result.pending ? t('queue.toast.stopRequested', 'Stop requested. Waiting for printer status.') : t('queue.toast.stopped'));
     },
-    onError: () => showToast(t('queue.toast.stopFailed'), 'error'),
+    onError: (err) => showToast(err instanceof Error ? err.message : t('queue.toast.stopFailed'), 'error'),
   });
 
   // Start with the filament "Print anyway" confirmations (#1496, #2799),
@@ -2440,13 +2442,19 @@ export function QueuePage() {
     }
   };
 
-  const activeItems = useMemo(() => {
+  const reservedItems = useMemo(() => {
     let items = queue?.filter(i => i.status === 'printing') || [];
     if (filterLocation) {
       items = items.filter(matchesLocationFilter);
     }
     return items.filter(matchesLabelFilter);
   }, [queue, filterLocation, matchesLocationFilter, matchesLabelFilter]);
+
+  const waitingCloud = reservedItems.filter(item => item.waiting_reason === 'cloud_wait' || item.waiting_reason === 'cloud_review');
+  const activeItems = useMemo(
+    () => reservedItems.filter(item => item.waiting_reason !== 'cloud_wait' && item.waiting_reason !== 'cloud_review'),
+    [reservedItems],
+  );
 
   // Queue items eligible for an "if started now" ETA (#2740).
   //
@@ -2584,6 +2592,21 @@ export function QueuePage() {
     });
     return map;
   }, [activePrinterIds, printerStatusQueries]);
+
+  // Refresh on a terminal report. Only the server can move the row to history.
+  const finishingCloudIds = activeItems
+    .filter(item => item.waiting_reason === 'cloud_active' && item.printer_id != null &&
+      ['FINISH', 'FAILED', 'CANCELLED', 'CANCELED'].includes(printerStateMap[item.printer_id] ?? ''))
+    .map(item => item.id).join(',');
+  useEffect(() => {
+    if (!finishingCloudIds) return;
+    void queryClient.invalidateQueries({ queryKey: ['queue'] });
+    const timer = setTimeout(() => void queryClient.invalidateQueries({ queryKey: ['queue'] }), 1200);
+    return () => {
+      clearTimeout(timer);
+      void queryClient.invalidateQueries({ queryKey: ['queue', 'history'] });
+    };
+  }, [finishingCloudIds, queryClient]);
 
   // Build a map of printer_id -> full status for timeline view
   const printerStatusMap = useMemo(() => {
@@ -2970,7 +2993,7 @@ export function QueuePage() {
           live in their own tabs so the queue page stays focused. */}
       <div className="flex gap-1 border-b border-bambu-dark-tertiary mb-6 overflow-x-auto">
         {([
-          { id: 'queue' as const, label: t('queue.tabs.queue'), icon: Clock, count: pendingItems.length + activeItems.length },
+          { id: 'queue' as const, label: t('queue.tabs.queue'), icon: Clock, count: pendingItems.length + reservedItems.length },
           // #3615: same query as the To do button in the navigation, so the counts agree.
           { id: 'todo' as const, label: t('queueTodo.title'), icon: ListChecks, count: queueTodo?.count ?? 0 },
           { id: 'batches' as const, label: t('queue.tabs.batches'), icon: Package, count: activeBatchCount },
@@ -3006,7 +3029,7 @@ export function QueuePage() {
       {/* Summary Stats — about the print queue, not pipelines. */}
       {activeTab !== 'pipelines' && activeTab !== 'batches' && activeTab !== 'todo' && <QueueStatsBar
         activeCount={activeItems.length}
-        pendingCount={pendingItems.length}
+        pendingCount={pendingItems.length + waitingCloud.length}
         totalTime={totalQueueTime}
         totalWeight={totalWeight}
         historyCount={historyTotal}
@@ -3265,6 +3288,21 @@ export function QueuePage() {
         />
       ) : (
         <div className="space-y-6 sm:space-y-8">
+          {waitingCloud.length > 0 && (
+            <section className="space-y-2">
+              <h2 className="font-semibold text-white">{t('queue.status.waiting')}</h2>
+              {waitingCloud.map(item => (
+                <div key={item.id} className="rounded-lg border border-amber-500/30 p-4">
+                  <div className="font-medium">{item.printer_name} · {item.archive_name || item.library_file_name}</div>
+                  <p className="mt-1 text-sm text-amber-500">
+                    {item.waiting_reason === 'cloud_review'
+                      ? t('queue.cloudReview', 'Delivery unconfirmed. Check Handy before retrying.')
+                      : t('queue.cloudWait', 'Waiting for the printer to start this job.')}
+                  </p>
+                </div>
+              ))}
+            </section>
+          )}
           {/* Active Prints */}
           {activeItems.length > 0 && (
             <div>

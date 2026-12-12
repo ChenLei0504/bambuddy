@@ -4,7 +4,7 @@ import math
 import re
 import traceback
 from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -18,6 +18,7 @@ from backend.app.services.bambu_mqtt import (
     PrinterState,
     get_stage_name,
 )
+from backend.app.services.open_bamboo.client import CloudPrinterClient, observe
 from backend.app.services.panda_breath import panda_breath_service
 from backend.app.services.pause_eta import next_pause
 from backend.app.utils.ams_humidity import ams_humidity_percent
@@ -887,15 +888,49 @@ class PrinterManager:
         if remembered:
             self._last_trays[printer_id] = remembered
 
+    async def monitor_cloud(self, binary: str, session_dir: str, printers: list[Printer]) -> None:
+        """Run one read-only child for an explicitly selected cloud inventory."""
+        with ExitStack() as stack:
+            clients = {}
+            for printer in printers:
+                serial = printer.serial_number
+                if not serial or serial in clients or printer.id is None:
+                    raise ValueError("Expected distinct registered printers")
+                clients[serial] = stack.enter_context(self.observe_cloud(printer))
+            await observe(binary, session_dir, clients)
+
+    @contextmanager
+    def observe_cloud(self, printer: Printer) -> Iterator[CloudPrinterClient]:
+        """Expose native status for a scoped observer, without granting LAN controls."""
+        pid = printer.id
+        if pid in self._clients:
+            raise ValueError("Printer already registered")
+        client = self._register_client(printer, cloud=True)
+        try:
+            yield client
+        finally:
+            if self._clients.get(pid) is client:
+                self.disconnect_printer(pid)
+
     async def connect_printer(self, printer: Printer) -> bool:
-        """Connect to a printer."""
+        """Cloud connections are owned by the account session, never LAN."""
+        if printer.ip_address == "cloud.invalid" or isinstance(self._clients.get(printer.id), CloudPrinterClient):
+            return False
         if printer.id in self._clients:
             self.disconnect_printer(printer.id)
+        client = self._register_client(printer, cloud=False)
+        await asyncio.sleep(1)
+        return client.state.connected
 
+    def _register_client(self, printer: Printer, *, cloud: bool):
         printer_id = printer.id
 
         def on_state_change(state: PrinterState):
-            if self._on_status_change:
+            if cloud and self._clients.get(printer_id) is not client:
+                return
+            if cloud and not self._on_status_change:
+                self.schedule_status_broadcast(printer_id)
+            elif self._on_status_change:
                 self._schedule_async(self._on_status_change(printer_id, state))
 
         def on_print_start(data: dict):
@@ -954,36 +989,40 @@ class PrinterManager:
             if self._on_tray_change:
                 self._schedule_async(self._on_tray_change(printer_id, tray_global, layer_num))
 
-        client = BambuMQTTClient(
-            ip_address=printer.ip_address,
-            serial_number=printer.serial_number,
-            access_code=printer.access_code,
-            model=printer.model,
-            on_state_change=on_state_change,
-            on_print_start=on_print_start,
-            on_print_complete=on_print_complete,
-            on_ams_change=on_ams_change,
-            on_fts_inlet_change=on_fts_inlet_change,
-            on_ams_presence_change=on_ams_presence_change,
-            on_layer_change=on_layer_change,
-            on_print_progress=on_print_progress,
-            on_bed_temp_update=on_bed_temp_update,
-            on_drying_complete=on_drying_complete,
-            on_drying_cycle_end=on_drying_cycle_end,
-            on_print_running_observed=on_print_running_observed,
-            on_finish_photo_moment=on_finish_photo_moment,
-            on_assignment_verified=on_assignment_verified,
-            on_tray_change=on_tray_change,
-        )
+        callbacks = {
+            "on_state_change": on_state_change,
+            "on_print_start": on_print_start,
+            "on_print_complete": on_print_complete,
+            "on_ams_change": on_ams_change,
+            "on_fts_inlet_change": on_fts_inlet_change,
+            "on_ams_presence_change": on_ams_presence_change,
+            "on_layer_change": on_layer_change,
+            "on_print_progress": on_print_progress,
+            "on_bed_temp_update": on_bed_temp_update,
+            "on_drying_complete": on_drying_complete,
+            "on_drying_cycle_end": on_drying_cycle_end,
+            "on_print_running_observed": on_print_running_observed,
+            "on_finish_photo_moment": on_finish_photo_moment,
+            "on_assignment_verified": on_assignment_verified,
+            "on_tray_change": on_tray_change,
+        }
 
-        client.connect()
+        if cloud:
+            client = CloudPrinterClient(printer.serial_number, printer.model, **callbacks)
+        else:
+            client = BambuMQTTClient(
+                ip_address=printer.ip_address,
+                serial_number=printer.serial_number,
+                access_code=printer.access_code,
+                model=printer.model,
+                **callbacks,
+            )
+            client.connect()
         self._clients[printer_id] = client
         self._models[printer_id] = printer.model  # Cache model for feature detection
         self._printer_info[printer_id] = PrinterInfo(printer.name, printer.serial_number)
 
-        # Wait a moment for connection
-        await asyncio.sleep(1)
-        return client.state.connected
+        return client
 
     def disconnect_printer(self, printer_id: int, timeout: float = 0):
         """Disconnect from a printer."""
@@ -996,13 +1035,13 @@ class PrinterManager:
 
     def disconnect_all(self, timeout: float = 0):
         """Disconnect from all printers."""
-        for printer_id in list(self._clients.keys()):
+        for printer_id in list(self._clients):
             self.disconnect_printer(printer_id, timeout=timeout)
 
     def get_status(self, printer_id: int) -> PrinterState | None:
         """Get the current status of a printer (checks for stale connections)."""
-        if printer_id in self._clients:
-            client = self._clients[printer_id]
+        client = self._clients.get(printer_id)
+        if client is not None:
             # Check staleness and update connected state if needed
             client.check_staleness()
             return client.state
@@ -1053,11 +1092,18 @@ class PrinterManager:
 
     def is_connected(self, printer_id: int) -> bool:
         """Check if a printer is connected (checks for stale connections)."""
-        if printer_id in self._clients:
-            client = self._clients[printer_id]
+        client = self._clients.get(printer_id)
+        if client is not None:
             # Check staleness and update connected state if needed
             return client.check_staleness()
         return False
+
+    def supports_dispatch(self, printer_id: int) -> bool:
+        """Read-only clients must not claim queue jobs or enter the LAN upload path."""
+        client = self._clients.get(printer_id)
+        if client is None:
+            return self.is_connected(printer_id)
+        return getattr(client, "supports_dispatch", True) is not False
 
     def get_client(self, printer_id: int) -> BambuMQTTClient | None:
         """Get the MQTT client for a printer."""
@@ -1763,6 +1809,15 @@ def vt_trays_to_dicts(raw: object, resolve_slot_k: Callable) -> list[dict]:
     return vt_tray
 
 
+def active_cover_url(printer_id: int | None, state: PrinterState) -> str | None:
+    """Queue prints can have an archived 3MF and task tag but no firmware filename."""
+    if not printer_id or state.state not in ("RUNNING", "PAUSE"):
+        return None
+    if state.gcode_file or re.fullmatch(r"bb-[0-9a-f]{32}", state.subtask_name or ""):
+        return f"/api/v1/printers/{printer_id}/cover"
+    return None
+
+
 def printer_state_to_dict(
     state: PrinterState,
     printer_id: int | None = None,
@@ -2005,12 +2060,7 @@ def printer_state_to_dict(
         # there is none, so a WebSocket merge drops a device that went away.
         "panda_breath": panda_breath_service.state_for_printer(printer_id),
     }
-    # Add cover URL if there's an active print and printer_id is provided
-    # Include PAUSE state so skip objects modal can show cover
-    if printer_id and state.state in ("RUNNING", "PAUSE") and state.gcode_file:
-        result["cover_url"] = f"/api/v1/printers/{printer_id}/cover"
-    else:
-        result["cover_url"] = None
+    result["cover_url"] = active_cover_url(printer_id, state)
     # The display name + model, so a WS consumer can label the printer from the
     # snapshot alone (#963 follow-up; the SPA itself takes them from
     # /api/v1/printers). PrinterInfo only carries name/serial_number; the model
@@ -2048,7 +2098,7 @@ async def init_printer_connections(db: AsyncSession):
     lazy-load is triggered on the shared session.
     """
     result = await db.execute(select(Printer).where(Printer.is_active.is_(True)))
-    printers = result.scalars().all()
+    printers = [p for p in result.scalars().all() if p.ip_address != "cloud.invalid"]
 
     outcomes = await asyncio.gather(
         *(printer_manager.connect_printer(printer) for printer in printers),

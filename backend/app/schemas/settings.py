@@ -253,7 +253,7 @@ class AppSettings(BaseModel):
     # Auto-print G-code injection (#422)
     gcode_snippets: str = Field(
         default="",
-        description="JSON: per-model G-code injection snippets {model: {start_gcode, end_gcode}}",
+        description="JSON: model defaults and optional @device:serial G-code overrides",
     )
 
     # Scheduled local backup (#884)
@@ -1166,6 +1166,11 @@ class AppSettingsUpdate(BaseModel):
             raise ValueError("gcode_snippets must be valid JSON or empty")
         if not isinstance(parsed, dict):
             raise ValueError("gcode_snippets must be a JSON object keyed by printer model")
+        from backend.app.services.gcode_snippets import DEVICE_PREFIX, validate_device
+
+        for key, entry in parsed.items():
+            if key.startswith(DEVICE_PREFIX):
+                validate_device(key, entry)
         return v
 
     @field_validator("ldap_group_mapping")

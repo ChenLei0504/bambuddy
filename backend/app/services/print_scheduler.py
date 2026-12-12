@@ -21,6 +21,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from backend.app.services.open_bamboo import lifecycle
 from backend.app.core.config import settings
 from backend.app.core.database import async_session, run_with_retry
 from backend.app.core.filament_scope import (
@@ -2200,6 +2201,12 @@ class PrintScheduler:
         """
         try:
             async with async_session() as db:
+                from backend.app.services.open_bamboo.plates import cleanup
+
+                try:
+                    await cleanup(db)
+                except OSError:
+                    logger.warning("Could not remove a staged cloud plate", exc_info=True)
                 result = await db.execute(
                     select(PrintQueueItem)
                     .where(PrintQueueItem.status == "printing")
@@ -2216,6 +2223,17 @@ class PrintScheduler:
                 for item in items:
                     printer_id = item.printer_id
                     seen_printers.add(printer_id)
+                    if item.waiting_reason in lifecycle.RESERVED:
+                        from backend.app.services.open_bamboo.dispatch import reconcile_claimed
+
+                        if await reconcile_claimed(db, item, printer_manager.get_client(printer_id)):
+                            closed = True
+                            if item.status in ("completed", "failed", "cancelled"):
+                                cleared = item.status == "completed" and item.cloud_plate_action == "spent"
+                                printer_manager.set_awaiting_plate_clear(
+                                    printer_id, not cleared or plate_clear.override(printer_id) is True
+                                )
+                        continue
                     state = printer_manager.get_status(printer_id)
                     status = _terminal_queue_status(state)
                     if status is None:
@@ -4073,6 +4091,10 @@ class PrintScheduler:
             self._rfid_reads[printer_id] = task
             task.add_done_callback(lambda _t, pid=printer_id: self._end_rfid_read(pid))
 
+    def notify_cloud_state_change(self) -> None:
+        """Run the normal reconciliation pass promptly, including during sleep."""
+        self._wake.set()
+
     async def _sleep_or_wake(self, seconds: float) -> None:
         """Sleep ``seconds``, or less if ``self._wake`` is set meanwhile (a read ended, #3131)."""
         if not self._wake.is_set():
@@ -4991,6 +5013,9 @@ class PrintScheduler:
                 continue
 
             is_connected = printer_manager.is_connected(printer.id)
+            # Cloud integration is pinned to an explicitly selected printer.
+            if getattr(printer, "ip_address", None) == lifecycle.HOST:
+                continue
             is_idle = self._is_printer_idle(printer.id, require_plate_clear) if is_connected else False
 
             if not is_connected:
@@ -7497,6 +7522,8 @@ class PrintScheduler:
         (#2860). ``ignore_plate_clear`` leaves the gate out whatever either says,
         for work that is not a print, such as drying.
         """
+        if not printer_manager.supports_dispatch(printer_id):
+            return False
         if not printer_manager.is_connected(printer_id):
             logger.debug("Printer %d: not connected", printer_id)
             return False
@@ -9638,6 +9665,11 @@ class PrintScheduler:
             if state is None or state.state != "FINISH":
                 continue
             client = printer_manager.get_client(pid)
+            # No cloud heat-soak lifecycle yet. Never record an unsent LAN hold.
+            from backend.app.services.printer_controls import is_cloud
+
+            if is_cloud(client):
+                continue
             if client is None:
                 continue
             next_item = next((it for it in items if it.printer_id == pid), None)
@@ -11584,6 +11616,243 @@ class PrintScheduler:
         except Exception:
             pass  # toast is best-effort
 
+    async def _upload_queue_file(self, db, item, printer, filename, file_path, remote_filename, remote_path, injected_path):
+        """LAN only. Return the cleanup timeout on success."""
+        # Get FTP retry settings
+        ftp_retry_enabled, ftp_retry_count, ftp_retry_delay, ftp_timeout = await get_ftp_retry_settings()
+
+        logger.info(
+            f"Queue item {item.id}: FTP upload starting - printer={printer.name} ({printer.model}), "
+            f"ip={printer.ip_address}, file={remote_filename}, local_path={file_path}, "
+            f"retry_enabled={ftp_retry_enabled}, retry_count={ftp_retry_count}, timeout={ftp_timeout}"
+        )
+
+        # Release the pooled DB connection before the FTP delete/upload (#2572).
+        # Every read this method needs (printer, archive/library, preheat) is
+        # done, and the library-file branch already committed its archive
+        # creation. Without this the transaction opened by the first SELECT above
+        # stays "idle in transaction" for the entire upload — multiple seconds
+        # for a large 3MF — pinning one pooled connection per in-flight dispatch;
+        # a farm dispatching many jobs at once then exhausts the pool. This was
+        # correlated to an exact idle-in-transaction session on a 93-printer farm
+        # (reporter @Jostxxl). expire_on_commit=False keeps item/printer/archive
+        # readable; the status writes below (upload-failure path and the
+        # pending->printing CAS) transparently open a fresh transaction.
+        # The owner is read here, after preheat, so the commit releases this read too.
+        toast_uid = await self._queue_owner_id(db, item)
+        await db.commit()
+
+        # Delete existing file if present (avoids 553 error on overwrite)
+        try:
+            logger.debug("Queue item %s: Deleting existing file %s if present...", item.id, remote_path)
+            delete_result = await delete_file_async(
+                printer.ip_address,
+                printer.access_code,
+                remote_path,
+                socket_timeout=ftp_timeout,
+                printer_model=printer.model,
+                # This delete and the upload below are one bounded, user-initiated
+                # unit -- at most nine connections -- so neither skips on the
+                # handshake cool-off the opportunistic sweeps rely on. In #2898's
+                # trace this delete took the TLS failure and armed the cool-off,
+                # and the upload's four attempts were then spent against it
+                # without a socket being opened.
+                respect_handshake_cooloff=False,
+            )
+            logger.debug("Queue item %s: Delete result: %s", item.id, delete_result)
+        except Exception as e:
+            logger.debug("Queue item %s: Delete failed (may not exist): %s", item.id, e)
+
+        # Dispatch toast — announce the upload start with the total byte
+        # count so the frontend can render an honest progress bar.
+        toast_file_name = filename.replace(".gcode.3mf", "").replace(".3mf", "")
+        try:
+            total_bytes = file_path.stat().st_size
+        except OSError:
+            total_bytes = 0
+        try:
+            await ws_manager.send_queue_item_uploading(
+                user_id=toast_uid,
+                queue_item_id=item.id,
+                printer_id=item.printer_id,
+                printer_name=printer.name,
+                file_name=toast_file_name,
+                total_bytes=total_bytes,
+            )
+        except Exception:
+            pass  # toast is best-effort
+
+        progress_bridge = _UploadProgressBridge(toast_uid, item.id)
+
+        # A deadline expiry gets its own message: "check your SD card" is the
+        # wrong advice for a link that was simply too slow to finish (#2529).
+        upload_error: str | None = None
+
+        # Why the upload failed, straight from the client rather than inferred.
+        # Owned here, so a background fetch for another print cannot overwrite
+        # it between the failure and the sentence built from it (#2899).
+        upload_failure = FtpFailureReport()
+
+        try:
+            # The printer's MQTT goes quiet while it receives the file; the
+            # stale check must not reconnect it under the print command (#3538).
+            with printer_manager.uploading(item.printer_id):
+                if ftp_retry_enabled:
+                    uploaded = await with_ftp_retry(
+                        upload_file_async,
+                        printer.ip_address,
+                        printer.access_code,
+                        file_path,
+                        remote_path,
+                        socket_timeout=ftp_timeout,
+                        printer_model=printer.model,
+                        progress_callback=progress_bridge,
+                        respect_handshake_cooloff=False,
+                        failure=upload_failure,
+                        max_retries=ftp_retry_count,
+                        retry_delay=ftp_retry_delay,
+                        operation_name=f"Upload print to {printer.name}",
+                        # The scheduler tries again after its backoff, so a
+                        # hung file service gets one attempt a round (#3790).
+                        stall_ip=printer.ip_address,
+                    )
+                else:
+                    uploaded = await upload_file_async(
+                        printer.ip_address,
+                        printer.access_code,
+                        file_path,
+                        remote_path,
+                        socket_timeout=ftp_timeout,
+                        printer_model=printer.model,
+                        progress_callback=progress_bridge,
+                        respect_handshake_cooloff=False,
+                        failure=upload_failure,
+                    )
+        except UploadCancelled as e:
+            uploaded = False
+            upload_error = (
+                "Upload was too slow to finish and was cancelled. The printer's connection could not sustain "
+                "the transfer — check its Wi-Fi signal, or move it closer to the access point."
+            )
+            logger.error("Queue item %s: upload deadline exceeded: %s", item.id, e)
+        except Exception as e:
+            uploaded = False
+            logger.error("Queue item %s: FTP error: %s (type: %s)", item.id, e, type(e).__name__)
+
+        # Clean up injected temp file after upload attempt
+        if injected_path and injected_path.exists():
+            injected_path.unlink(missing_ok=True)
+
+        # Again after the upload, which can take minutes: an owner deleted
+        # meanwhile gets no more toasts, and neither does whoever has their id.
+        toast_uid = await self._queue_owner_id(db, item)
+
+        # The printer's copy at this path was replaced (or deleted above): the
+        # file browser's previews must not show the old one.
+        from backend.app.services.printer_file_cache import printer_file_cache
+
+        printer_file_cache.forget(printer.id, remote_path)
+
+        if not uploaded:
+            # This used to be one string for every upload failure, telling
+            # everyone to check the SD card. The client knows which of seven
+            # things went wrong and logs each one differently; it just had no
+            # way to say so here, so the card got named even for a TLS
+            # handshake that never reached the printer's filesystem (#2899).
+            error_msg = upload_error or describe_upload_failure(upload_failure.failure)
+            failure = upload_failure.failure
+            if failure is not None and failure.kind is FtpFailureKind.STORAGE:
+                try:
+                    validate_print_filename(remote_filename)
+                except InvalidFilenameError as e:
+                    # This 553 is the file's name, which no card can hold, not
+                    # the printer's storage: it would be refused on every retry
+                    # and every printer, so this item fails and the queue goes on.
+                    upload_error = f"The printer could not create the file {remote_filename!r}: {e}. Rename the file."
+                    error_msg = upload_error
+            if upload_error is None and failure is not None and failure.kind in _UPLOAD_REQUEUE_KINDS:
+                await self._requeue_after_upload_refused(db, item, printer, error_msg, toast_uid, failure.kind)
+                return
+            if not await self._fail_dispatch(db, item, error_msg):
+                await self._close_cancelled_dispatch_toast(item, toast_uid)
+                return
+            logger.error(
+                f"Queue item {item.id}: FTP upload failed - printer={printer.name}, model={printer.model}, "
+                f"ip={printer.ip_address}. Check logs above for storage diagnostics and specific error codes."
+            )
+
+            # Send failure notification
+            await notification_service.on_queue_job_failed(
+                job_name=filename.replace(".gcode.3mf", "").replace(".3mf", ""),
+                printer_id=printer.id,
+                printer_name=printer.name,
+                # The same sentence the queue shows. A push notification saying
+                # something different from the UI is its own small bug (#2899).
+                reason=error_msg,
+                db=db,
+            )
+            try:
+                await ws_manager.send_queue_item_failed(
+                    user_id=toast_uid,
+                    queue_item_id=item.id,
+                    printer_id=item.printer_id,
+                    reason="upload_failed",
+                )
+            except Exception:
+                pass
+            await self._power_off_if_needed(db, item)
+            return
+
+        # The printer took a file, so any run of refused uploads is over: the
+        # next refusal starts again at the shortest backoff, and notifies (#3210).
+        self._upload_refusals.pop(printer.id, None)
+        self._upload_refusal_kind.pop(printer.id, None)
+        self._upload_refusal_notified.pop(printer.id, None)
+
+        # Plate changer guard again (#3575): the upload took a while, and the
+        # count may have run out meanwhile. Leave the item pending and take the
+        # file off the printer again.
+        if item.printer_id in self._plate_changer_ids and await self._plate_changer_blocks_dispatch(
+            db, item.printer_id
+        ):
+            logger.info(
+                "Queue item %s: printer %s ran out of plates during the upload — "
+                "deferring dispatch, leaving item pending (#3575)",
+                item.id,
+                item.printer_id,
+            )
+            try:
+                await delete_file_async(
+                    printer.ip_address,
+                    printer.access_code,
+                    remote_path,
+                    socket_timeout=ftp_timeout,
+                    printer_model=printer.model,
+                )
+            except Exception as cleanup_err:
+                logger.debug(
+                    "Queue item %s: best-effort cleanup of uploaded file failed: %s",
+                    item.id,
+                    cleanup_err,
+                )
+            if item.target_model:
+                await self._release_model_assignment(db, item, printer.id)
+            try:
+                # Closes the upload toast; the frontend shows
+                # dispatchToast.failed.plate_changer_empty ("Plate changer
+                # empty, the job stays in the queue").
+                await ws_manager.send_queue_item_failed(
+                    user_id=toast_uid,
+                    queue_item_id=item.id,
+                    printer_id=printer.id,
+                    reason="plate_changer_empty",
+                )
+            except Exception:
+                pass  # toast is best-effort
+            return
+
+        return ftp_timeout, toast_uid
+
     async def _start_print(self, db: AsyncSession, item: PrintQueueItem):
         """Upload file and start print for a queue item.
 
@@ -11591,6 +11860,9 @@ class PrintScheduler:
         - archive_id: Print from an existing archive
         - library_file_id: Print from a library file (file manager)
         """
+        if item.printer_id is not None and not printer_manager.supports_dispatch(item.printer_id):
+            await self._defer_until_printer_idle(db, item)
+            return
         logger.info("Starting queue item %s", item.id)
 
         # Also covers a reservation left active by a process interruption
@@ -11656,6 +11928,19 @@ class PrintScheduler:
                 return
             logger.error("Queue item %s: Printer %s not found", item.id, item.printer_id)
             await self._power_off_if_needed(db, item)
+            return
+
+        # Registry membership can change while awaiting the budget check.
+        # The durable cloud marker must never reach the LAN FTP path.
+        from backend.app.services.printer_controls import is_cloud
+
+        client = printer_manager.get_client(printer.id)
+        cloud = is_cloud(client)
+        if cloud != (printer.ip_address == lifecycle.HOST) or (cloud and (
+            client.serial != printer.serial_number or not client.supports_dispatch
+            or client.queue_printer_id != printer.id
+        )):
+            await self._defer_until_printer_idle(db, item)
             return
 
         # Check printer is connected
@@ -12070,6 +12355,14 @@ class PrintScheduler:
             await self._power_off_if_needed(db, item)
             return
 
+        if cloud and (
+            item.nozzle_mapping not in (None, "", "[]", "null")
+            or item.filament_overrides not in (None, "", "[]", "null")
+            or item.target_model
+        ):
+            await self._fail_dispatch(db, item, "Unsupported cloud queue options for single-plate printing")
+            return
+
         # Preheat / heat-soak (#1468) — fires before upload so the printer's
         # bed (and chamber, if applicable) is at temperature when the firmware
         # starts the actual print routine. Best-effort: any failure logs and
@@ -12079,7 +12372,7 @@ class PrintScheduler:
         # stage was holding at temperature. Uploading and starting it anyway
         # would print a job the user has already called off, so abandon the
         # dispatch here; `_dispatch_one`'s finally clause unwinds the heaters.
-        if not await self._preheat_and_soak(db, item, printer, archive):
+        if not cloud and not await self._preheat_and_soak(db, item, printer, archive):
             logger.info("Queue item %s: dispatch abandoned — cancelled during preheat", item.id)
             return
 
@@ -12098,12 +12391,26 @@ class PrintScheduler:
         # only a START snippet was injected. Only an END snippet changes what the
         # camera sees at print completion.
         end_gcode_injected = False
-        if item.gcode_injection:
+        cloud_plate_action = None
+        if cloud:
+            from backend.app.services.open_bamboo import plates
+
+            try:
+                file_path, cloud_plate_action = await plates.prepare(
+                    self, db, printer, item, file_path, effective_plate_id
+                )
+            except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                await self._fail_dispatch(db, item, f"Cloud plate preparation failed: {exc}")
+                return
+            end_gcode_injected = cloud_plate_action == "swap" and item.gcode_injection
+        elif item.gcode_injection:
+            from backend.app.services.gcode_snippets import Y40_MARKER, DeviceSnippetError, resolve
+
             try:
                 snippets_raw = await self._get_setting(db, "gcode_snippets")
                 if snippets_raw:
                     snippets = json.loads(snippets_raw)
-                    model_snippets = snippets.get(printer.model, {})
+                    model_snippets = resolve(snippets, printer)
                     start_gc = (model_snippets.get("start_gcode") or "").strip()
                     end_gc = (model_snippets.get("end_gcode") or "").strip()
                     if start_gc or end_gc:
@@ -12112,6 +12419,8 @@ class PrintScheduler:
                         injected_path = inject_gcode_into_3mf(
                             file_path, effective_plate_id, start_gc or None, end_gc or None
                         )
+                        if not injected_path and Y40_MARKER in end_gc:
+                            raise DeviceSnippetError("切片不匹配 A1 Y40 换板位置，已停止发送")
                         if injected_path:
                             file_path = injected_path
                             end_gcode_injected = bool(end_gc)
@@ -12120,6 +12429,9 @@ class PrintScheduler:
                             logger.warning(
                                 "Queue item %s: G-code injection returned no result, using original", item.id
                             )
+            except DeviceSnippetError as exc:
+                await self._fail_dispatch(db, item, str(exc))
+                return
             except Exception as e:
                 logger.warning("Queue item %s: G-code injection failed, using original: %s", item.id, e)
 
@@ -12127,7 +12439,7 @@ class PrintScheduler:
         # ends with user End G-code — which means the plate may be gone by the
         # time FINISH arrives (#1867). Flag it here; `on_print_start` binds it to
         # the print once the printer confirms it running.
-        if end_gcode_injected:
+        if end_gcode_injected and not cloud:
             print_dispatch_context.mark_pending(printer.id)
 
         # Upload to root directory (not /cache/) - the start_print command references
@@ -12135,238 +12447,16 @@ class PrintScheduler:
         remote_filename = derive_remote_filename(filename)
         remote_path = f"/{remote_filename}"
 
-        # Get FTP retry settings
-        ftp_retry_enabled, ftp_retry_count, ftp_retry_delay, ftp_timeout = await get_ftp_retry_settings()
-
-        logger.info(
-            f"Queue item {item.id}: FTP upload starting - printer={printer.name} ({printer.model}), "
-            f"ip={printer.ip_address}, file={remote_filename}, local_path={file_path}, "
-            f"retry_enabled={ftp_retry_enabled}, retry_count={ftp_retry_count}, timeout={ftp_timeout}"
-        )
-
-        # Release the pooled DB connection before the FTP delete/upload (#2572).
-        # Every read this method needs (printer, archive/library, preheat) is
-        # done, and the library-file branch already committed its archive
-        # creation. Without this the transaction opened by the first SELECT above
-        # stays "idle in transaction" for the entire upload — multiple seconds
-        # for a large 3MF — pinning one pooled connection per in-flight dispatch;
-        # a farm dispatching many jobs at once then exhausts the pool. This was
-        # correlated to an exact idle-in-transaction session on a 93-printer farm
-        # (reporter @Jostxxl). expire_on_commit=False keeps item/printer/archive
-        # readable; the status writes below (upload-failure path and the
-        # pending->printing CAS) transparently open a fresh transaction.
-        # The owner is read here, after preheat, so the commit releases this read too.
-        toast_uid = await self._queue_owner_id(db, item)
-        await db.commit()
-
-        # Delete existing file if present (avoids 553 error on overwrite)
-        try:
-            logger.debug("Queue item %s: Deleting existing file %s if present...", item.id, remote_path)
-            delete_result = await delete_file_async(
-                printer.ip_address,
-                printer.access_code,
-                remote_path,
-                socket_timeout=ftp_timeout,
-                printer_model=printer.model,
-                # This delete and the upload below are one bounded, user-initiated
-                # unit -- at most nine connections -- so neither skips on the
-                # handshake cool-off the opportunistic sweeps rely on. In #2898's
-                # trace this delete took the TLS failure and armed the cool-off,
-                # and the upload's four attempts were then spent against it
-                # without a socket being opened.
-                respect_handshake_cooloff=False,
+        if cloud:
+            toast_uid = await self._queue_owner_id(db, item)
+            await db.commit()
+        else:
+            upload = await self._upload_queue_file(
+                db, item, printer, filename, file_path, remote_filename, remote_path, injected_path
             )
-            logger.debug("Queue item %s: Delete result: %s", item.id, delete_result)
-        except Exception as e:
-            logger.debug("Queue item %s: Delete failed (may not exist): %s", item.id, e)
-
-        # Dispatch toast — announce the upload start with the total byte
-        # count so the frontend can render an honest progress bar.
-        toast_file_name = filename.replace(".gcode.3mf", "").replace(".3mf", "")
-        try:
-            total_bytes = file_path.stat().st_size
-        except OSError:
-            total_bytes = 0
-        try:
-            await ws_manager.send_queue_item_uploading(
-                user_id=toast_uid,
-                queue_item_id=item.id,
-                printer_id=item.printer_id,
-                printer_name=printer.name,
-                file_name=toast_file_name,
-                total_bytes=total_bytes,
-            )
-        except Exception:
-            pass  # toast is best-effort
-
-        progress_bridge = _UploadProgressBridge(toast_uid, item.id)
-
-        # A deadline expiry gets its own message: "check your SD card" is the
-        # wrong advice for a link that was simply too slow to finish (#2529).
-        upload_error: str | None = None
-
-        # Why the upload failed, straight from the client rather than inferred.
-        # Owned here, so a background fetch for another print cannot overwrite
-        # it between the failure and the sentence built from it (#2899).
-        upload_failure = FtpFailureReport()
-
-        try:
-            # The printer's MQTT goes quiet while it receives the file; the
-            # stale check must not reconnect it under the print command (#3538).
-            with printer_manager.uploading(item.printer_id):
-                if ftp_retry_enabled:
-                    uploaded = await with_ftp_retry(
-                        upload_file_async,
-                        printer.ip_address,
-                        printer.access_code,
-                        file_path,
-                        remote_path,
-                        socket_timeout=ftp_timeout,
-                        printer_model=printer.model,
-                        progress_callback=progress_bridge,
-                        respect_handshake_cooloff=False,
-                        failure=upload_failure,
-                        max_retries=ftp_retry_count,
-                        retry_delay=ftp_retry_delay,
-                        operation_name=f"Upload print to {printer.name}",
-                        # The scheduler tries again after its backoff, so a
-                        # hung file service gets one attempt a round (#3790).
-                        stall_ip=printer.ip_address,
-                    )
-                else:
-                    uploaded = await upload_file_async(
-                        printer.ip_address,
-                        printer.access_code,
-                        file_path,
-                        remote_path,
-                        socket_timeout=ftp_timeout,
-                        printer_model=printer.model,
-                        progress_callback=progress_bridge,
-                        respect_handshake_cooloff=False,
-                        failure=upload_failure,
-                    )
-        except UploadCancelled as e:
-            uploaded = False
-            upload_error = (
-                "Upload was too slow to finish and was cancelled. The printer's connection could not sustain "
-                "the transfer — check its Wi-Fi signal, or move it closer to the access point."
-            )
-            logger.error("Queue item %s: upload deadline exceeded: %s", item.id, e)
-        except Exception as e:
-            uploaded = False
-            logger.error("Queue item %s: FTP error: %s (type: %s)", item.id, e, type(e).__name__)
-
-        # Clean up injected temp file after upload attempt
-        if injected_path and injected_path.exists():
-            injected_path.unlink(missing_ok=True)
-
-        # Again after the upload, which can take minutes: an owner deleted
-        # meanwhile gets no more toasts, and neither does whoever has their id.
-        toast_uid = await self._queue_owner_id(db, item)
-
-        # The printer's copy at this path was replaced (or deleted above): the
-        # file browser's previews must not show the old one.
-        from backend.app.services.printer_file_cache import printer_file_cache
-
-        printer_file_cache.forget(printer.id, remote_path)
-
-        if not uploaded:
-            # This used to be one string for every upload failure, telling
-            # everyone to check the SD card. The client knows which of seven
-            # things went wrong and logs each one differently; it just had no
-            # way to say so here, so the card got named even for a TLS
-            # handshake that never reached the printer's filesystem (#2899).
-            error_msg = upload_error or describe_upload_failure(upload_failure.failure)
-            failure = upload_failure.failure
-            if failure is not None and failure.kind is FtpFailureKind.STORAGE:
-                try:
-                    validate_print_filename(remote_filename)
-                except InvalidFilenameError as e:
-                    # This 553 is the file's name, which no card can hold, not
-                    # the printer's storage: it would be refused on every retry
-                    # and every printer, so this item fails and the queue goes on.
-                    upload_error = f"The printer could not create the file {remote_filename!r}: {e}. Rename the file."
-                    error_msg = upload_error
-            if upload_error is None and failure is not None and failure.kind in _UPLOAD_REQUEUE_KINDS:
-                await self._requeue_after_upload_refused(db, item, printer, error_msg, toast_uid, failure.kind)
+            if upload is None:
                 return
-            if not await self._fail_dispatch(db, item, error_msg):
-                await self._close_cancelled_dispatch_toast(item, toast_uid)
-                return
-            logger.error(
-                f"Queue item {item.id}: FTP upload failed - printer={printer.name}, model={printer.model}, "
-                f"ip={printer.ip_address}. Check logs above for storage diagnostics and specific error codes."
-            )
-
-            # Send failure notification
-            await notification_service.on_queue_job_failed(
-                job_name=filename.replace(".gcode.3mf", "").replace(".3mf", ""),
-                printer_id=printer.id,
-                printer_name=printer.name,
-                # The same sentence the queue shows. A push notification saying
-                # something different from the UI is its own small bug (#2899).
-                reason=error_msg,
-                db=db,
-            )
-            try:
-                await ws_manager.send_queue_item_failed(
-                    user_id=toast_uid,
-                    queue_item_id=item.id,
-                    printer_id=item.printer_id,
-                    reason="upload_failed",
-                )
-            except Exception:
-                pass
-            await self._power_off_if_needed(db, item)
-            return
-
-        # The printer took a file, so any run of refused uploads is over: the
-        # next refusal starts again at the shortest backoff, and notifies (#3210).
-        self._upload_refusals.pop(printer.id, None)
-        self._upload_refusal_kind.pop(printer.id, None)
-        self._upload_refusal_notified.pop(printer.id, None)
-
-        # Plate changer guard again (#3575): the upload took a while, and the
-        # count may have run out meanwhile. Leave the item pending and take the
-        # file off the printer again.
-        if item.printer_id in self._plate_changer_ids and await self._plate_changer_blocks_dispatch(
-            db, item.printer_id
-        ):
-            logger.info(
-                "Queue item %s: printer %s ran out of plates during the upload — "
-                "deferring dispatch, leaving item pending (#3575)",
-                item.id,
-                item.printer_id,
-            )
-            try:
-                await delete_file_async(
-                    printer.ip_address,
-                    printer.access_code,
-                    remote_path,
-                    socket_timeout=ftp_timeout,
-                    printer_model=printer.model,
-                )
-            except Exception as cleanup_err:
-                logger.debug(
-                    "Queue item %s: best-effort cleanup of uploaded file failed: %s",
-                    item.id,
-                    cleanup_err,
-                )
-            if item.target_model:
-                await self._release_model_assignment(db, item, printer.id)
-            try:
-                # Closes the upload toast; the frontend shows
-                # dispatchToast.failed.plate_changer_empty ("Plate changer
-                # empty, the job stays in the queue").
-                await ws_manager.send_queue_item_failed(
-                    user_id=toast_uid,
-                    queue_item_id=item.id,
-                    printer_id=printer.id,
-                    reason="plate_changer_empty",
-                )
-            except Exception:
-                pass  # toast is best-effort
-            return
+            ftp_timeout, toast_uid = upload
 
         # Parse AMS mapping if stored
         ams_mapping = None
@@ -12376,8 +12466,24 @@ class PrintScheduler:
             except json.JSONDecodeError:
                 logger.warning("Queue item %s: Invalid AMS mapping JSON, ignoring", item.id)
 
-        # Register as expected print so we don't create a duplicate archive
-        # Only applicable for archive-based prints
+        if cloud:
+            try:
+                prepared = await client.prepare_plate(
+                    self, item, file_path, effective_plate_id, ams_mapping, timelapse=item.timelapse
+                )
+            except ConnectionError:
+                return
+            except (ValueError, OSError, zipfile.BadZipFile) as exc:
+                await self._fail_dispatch(db, item, f"Cloud preflight failed: {exc}")
+                return
+            remote_filename = prepared[0]["command"]["payload"]["task_tag"]
+
+            if end_gcode_injected:
+                await db.commit()
+                if await plates.next_job(db, item) is None or await self._plate_changer_blocks_dispatch(db, printer.id):
+                    await self._defer_until_printer_idle(db, item)
+                    return
+
         if archive:
             from backend.app.main import register_expected_print
 
@@ -12435,7 +12541,8 @@ class PrintScheduler:
             .where(PrintQueueItem.status == "pending")
             .values(
                 status="printing",
-                started_at=now_utc,
+                started_at=None if cloud else now_utc,
+                **({"waiting_reason": lifecycle.WAIT, "cloud_plate_action": cloud_plate_action} if cloud else {}),
                 billing_run_id=billing_run_id,
                 color_substitutions=color_substitutions,
                 # Only a job that is sent keeps its preheat's shortfall, and a
@@ -12450,6 +12557,8 @@ class PrintScheduler:
                 "(cancelled or removed mid-dispatch) — aborting before MQTT send (#1853)",
                 item.id,
             )
+            if cloud:
+                return
             try:
                 await delete_file_async(
                     printer.ip_address,
@@ -12477,7 +12586,7 @@ class PrintScheduler:
         # Sync the in-memory item so subsequent code that reads item.status /
         # item.started_at sees the values we just persisted.
         item.status = "printing"
-        item.started_at = now_utc
+        item.started_at = None if cloud else now_utc
         item.billing_run_id = billing_run_id
         if archive is not None:
             archive.billing_run_id = billing_run_id
@@ -12506,7 +12615,14 @@ class PrintScheduler:
                     ),
                 )
 
-        # Clear the awaiting-plate-clear flag now that we're starting a new print
+        if cloud:
+            from backend.app.services.open_bamboo.dispatch import dispatch_claimed
+            if end_gcode_injected:
+                print_dispatch_context.mark_pending(printer.id)
+            await dispatch_claimed(self, db, item, client, prepared)
+            return
+
+        # Clear the awaiting-plate-clear flag now that we are starting a new print
         printer_manager.set_awaiting_plate_clear(item.printer_id, False)
 
         # #1898: with the opt-in default-good setting, moving on to the next
